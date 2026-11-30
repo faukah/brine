@@ -7,15 +7,17 @@
 @group(0) @binding(5) var<storage, read_write> occCur: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> stats: array<atomic<u32>, 16>;
 @group(0) @binding(7) var walls: texture_2d<f32>;
+@group(0) @binding(8) var<storage, read_write> hs: array<vec4f>;
+@group(0) @binding(9) var<storage, read_write> ready: array<atomic<u32>>;
 
-// chemistry is a tradeoff: zero mean, unit norm
+// chemistry is a tradeoff over the ten food channels: zero mean, unit norm
 fn normE(i: u32) {
   var m = 0.0;
-  for (var k = 0u; k < 4u; k++) { m += dot(gn[i].e[k], vec4f(1.0)); }
-  m = m / 16.0;
+  for (var k = 0u; k < 4u; k++) { m += dot(gn[i].e[k] * foodMask(k), vec4f(1.0)); }
+  m = m / 10.0;
   var n = 0.0;
   for (var k = 0u; k < 4u; k++) {
-    let e = gn[i].e[k] - vec4f(m);
+    let e = (gn[i].e[k] - vec4f(m)) * foodMask(k);
     gn[i].e[k] = e;
     n += dot(e, e);
   }
@@ -31,28 +33,62 @@ fn normV(i: u32) {
   for (var k = 0u; k < 4u; k++) { gn[i].v[k] = gn[i].v[k] * s; }
 }
 
-fn spawn(i: u32, s0: u32) {
+// The founding colony a spot belongs to: the nearest of one randomly placed site per PATCH-sized square.
+fn colony(pos: vec2f) -> u32 {
+  let pc = vec2i(floor(pos / PATCH));
+  let n = i32(G) / i32(PATCH);
+  var best = 1e9;
+  var id = 0u;
+  for (var j = 0; j < 9; j++) {
+    let q = pc + vec2i(j % 3 - 1, j / 3 - 1);
+    let w = ((q % n) + n) % n;
+    let key = pcg(u32(w.y * n + w.x) ^ pcg(u.seed + 0x2545F491u));
+    let site = (vec2f(q) + vec2f(f32(key & 0xFFFFu), f32(key >> 16u)) / 65536.0) * PATCH;
+    let d = distance(pos, site);
+    if (d < best) { best = d; id = key; }
+  }
+  return id;
+}
+
+// A new particle from nothing. Its genome comes from `gseed`, so particles given the same one are clones.
+fn spawn(i: u32, s0: u32, gseed: u32, pos: vec2f) {
   var rng = s0;
+  var g = gseed;
   var p: P;
-  p.pos = vec2f(rs(&rng), rs(&rng)) * (GF - 0.01);
+  p.pos = pos;
   p.vel = vec2f(0.0);
   p.energy = u.e0 * (0.5 + rs(&rng));
   p.age = 0.0;
   p.flags = 1u;
   p.childE = 0.0;
-  p.h1 = 4u + u32(rs(&rng) * 61.0);
-  p.h2 = 0u;
-  if (rs(&rng) < 0.6) { p.h2 = 4u + u32(rs(&rng) * 29.0); }
-  p.range = exp(rs(&rng) * 2.77);
-  p.lineage = i;
+  p.heading = rs(&rng) * 6.2831853;
+  p.h = 4u + u32(rs(&g) * 17.0);
+  p.hue = rs(&g);
+  p.range = exp(rs(&g) * 2.77);
+  let wb = i * WORDS;
+  for (var w = 0u; w < WORDS; w++) { wt[wb + w] = pcg(g ^ (w * 0x9E3779B9u)); }
   for (var k = 0u; k < 4u; k++) {
-    gn[i].e[k] = vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng));
-    gn[i].v[k] = vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng));
+    gn[i].e[k] = vec4f(rn(&g), rn(&g), rn(&g), rn(&g));
+    // food pulls or pushes a newcomer only weakly; what moves it is who is around
+    gn[i].v[k] = vec4f(rn(&g), rn(&g), rn(&g), rn(&g)) * 0.4;
   }
+  // Each newcomer is loud on a random few of the five signal channels and drawn to those, the way cells that
+  // stick to their own kind sort into tissues; the other channels may pull it either way. All of it then
+  // mutates like any other chemistry.
+  var loud: array<f32, 5>;
+  var pull: array<f32, 5>;
+  let sure = u32(rs(&g) * 5.0);
+  for (var k = 0u; k < 5u; k++) {
+    loud[k] = f32(rs(&g) < 0.4 || k == sure);
+    pull[k] = mix(rn(&g) * 0.5, 0.6 + 0.4 * rs(&g), loud[k]);
+  }
+  gn[i].s[0] = vec4f(loud[0], loud[1], loud[2], loud[3]);
+  gn[i].s[1] = vec4f(loud[4], 0.0, 0.0, 0.0);
+  gn[i].v[2] = vec4f(gn[i].v[2].xy, pull[0], pull[1]);
+  gn[i].v[3] = vec4f(pull[2], pull[3], pull[4], 0.0);
   normE(i);
   normV(i);
-  let wb = i * WORDS;
-  for (var w = 0u; w < WORDS; w++) { wt[wb + w] = pcg(rng ^ (w * 0x9E3779B9u)); }
+  for (var j = 0u; j < HV4; j++) { hs[i * HV4 + j] = vec4f(0.0); }
   ps[i] = p;
 }
 
@@ -72,7 +108,10 @@ fn init(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= N) { return; }
   atomicStore(&claim[i], 0u);
-  spawn(i, pcg(i ^ pcg(u.seed + 0x51ED270Bu)));
+  // the world starts as a patchwork of clonal colonies, so each has a way of its own from the first step
+  var rng = pcg(i ^ pcg(u.seed + 0x51ED270Bu));
+  let pos = vec2f(rs(&rng), rs(&rng)) * (GF - 0.01);
+  spawn(i, rng, colony(pos), pos);
 }
 
 @compute @workgroup_size(64)
@@ -81,17 +120,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (i >= N) { return; }
   if ((ps[i].flags & 1u) != 0u) { return; }
   var rng = pcg(i ^ pcg(u.step * 31u + u.seed + 17u));
+  // whoever dies is replaced by the child of a parent close to where it died, so ground is held and taken
   var parent = N;
+  let home = ps[i].pos;
   for (var t = 0u; t < 8u; t++) {
-    rng = pcg(rng);
-    let q = rng % N;
+    let off = (vec2f(rs(&rng), rs(&rng)) + vec2f(rs(&rng), rs(&rng)) - 1.0) * u.turf;
+    let cc = wrapCell(vec2i(floor(home + off)));
+    let r = atomicLoad(&ready[u32(cc.y) * G + u32(cc.x)]);
+    if (r == 0u) { continue; }
+    let q = r - 1u;
     if ((ps[q].flags & 3u) == 3u) {
-      let r = atomicCompareExchangeWeak(&claim[q], 0u, i + 1u);
-      if (r.exchanged) { parent = q; break; }
+      let x = atomicCompareExchangeWeak(&claim[q], 0u, i + 1u);
+      if (x.exchanged) { parent = q; break; }
+    }
+  }
+  // now and then a child comes from anywhere instead, which is how empty ground gets settled
+  if (parent == N && rs(&rng) < u.roam) {
+    for (var t = 0u; t < 8u; t++) {
+      rng = pcg(rng);
+      let q = rng % N;
+      if ((ps[q].flags & 3u) == 3u) {
+        let x = atomicCompareExchangeWeak(&claim[q], 0u, i + 1u);
+        if (x.exchanged) { parent = q; break; }
+      }
     }
   }
   if (parent == N) {
-    if (rs(&rng) < u.spawnProb) { spawn(i, rng); atomicAdd(&stats[8], 1u); }
+    if (rs(&rng) < u.spawnProb) {
+      let pos = vec2f(rs(&rng), rs(&rng)) * (GF - 0.01);
+      spawn(i, rng, pcg(rng ^ 0xA511E9B3u), pos);
+      atomicAdd(&stats[8], 1u);
+    }
     return;
   }
 
@@ -106,7 +165,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   p.age = 0.0;
   p.flags = 1u;
   p.childE = 0.0;
-  p.lineage = pp.lineage;
+  p.heading = pp.heading;
 
   // mutated chemistry
   var mc = u.mutChem;
@@ -115,18 +174,20 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     gn[i].e[k] = gn[parent].e[k] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc;
     gn[i].v[k] = gn[parent].v[k] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc;
   }
+  gn[i].s[0] = clamp(gn[parent].s[0] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc, vec4f(0.0), vec4f(1.0));
+  gn[i].s[1] = vec4f(clamp(gn[parent].s[1].x + rn(&rng) * mc, 0.0, 1.0), 0.0, 0.0, 0.0);
   normE(i);
   normV(i);
   p.range = clamp(pp.range * exp(rn(&rng) * 0.08), 0.75, 24.0);
 
   // mutated architecture
-  var h1 = i32(pp.h1);
-  var h2 = i32(pp.h2);
-  if (rs(&rng) < 0.08) { h1 += i32(rs(&rng) * 9.0) - 4; }
-  if (h2 > 0 && rs(&rng) < 0.08) { h2 = max(h2 + i32(rs(&rng) * 9.0) - 4, 1); }
-  if (rs(&rng) < 0.01) { if (h2 == 0) { h2 = 8; } else { h2 = 0; } }
-  p.h1 = u32(clamp(h1, 2, 64));
-  p.h2 = u32(clamp(h2, 0, 32));
+  var h = i32(pp.h);
+  if (rs(&rng) < 0.08) { h += i32(rs(&rng) * 5.0) - 2; }
+  p.h = u32(clamp(h, 2, i32(HM)));
+  // a colour that drifts with descent, so relatives look alike
+  p.hue = fract(pp.hue + rn(&rng) * mc * 0.15 + 1.0);
+  // the child starts out in its parent's state of mind
+  for (var j = 0u; j < HV4; j++) { hs[i * HV4 + j] = hs[parent * HV4 + j]; }
 
   // mutated weights
   let wb = i * WORDS;

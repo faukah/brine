@@ -34,10 +34,39 @@ const fn spec(
   }
 }
 
-pub const COUNT: usize = 25;
+pub const COUNT: usize = 30;
 
-/// Slot of the sun strength, the one parameter the host reads itself.
-const SUN: usize = 19;
+/// Floats that bring the block of tunables up to the 16-byte boundary the
+/// shader's arrays start on.
+pub const TAIL: usize = (4 - COUNT % 4) % 4;
+
+const fn same(a: &str, b: &str) -> bool {
+  let (a, b) = (a.as_bytes(), b.as_bytes());
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+    i += 1;
+  }
+  true
+}
+
+/// Slot of the tunable called `name`. A name that is not in [`SPECS`] runs
+/// off its end, which fails the build.
+const fn slot(name: &str) -> usize {
+  let mut i = 0;
+  while !same(SPECS[i].name, name) {
+    i += 1;
+  }
+  i
+}
+
+/// The one tunable the host reads itself.
+const SUN: usize = slot("sun");
 
 pub const SPECS: [Spec; COUNT] = [
   spec(
@@ -50,7 +79,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "basal",
-    0.002,
+    0.001,
     1e-4,
     0.02,
     true,
@@ -98,7 +127,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "noise",
-    0.01,
+    0.003,
     0.0,
     0.3,
     false,
@@ -130,7 +159,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "age_scale",
-    3000.0,
+    300.0,
     200.0,
     50000.0,
     true,
@@ -170,7 +199,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "hazard",
-    2e-5,
+    1e-4,
     1e-7,
     1e-2,
     true,
@@ -210,19 +239,11 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "heat",
-    1.0,
+    0.3,
     0.0,
     1.0,
     false,
-    "1: unassimilated food and upkeep are lost; less: excreted as waste",
-  ),
-  spec(
-    "pressure",
-    0.15,
-    0.0,
-    1.0,
-    false,
-    "crowding: push down the gradient of the presence channel",
+    "share of spent energy lost as heat; the rest is excreted into the field",
   ),
   spec(
     "presence",
@@ -234,11 +255,59 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "ambient",
+    0.012,
     0.0,
-    0.0,
-    0.05,
+    0.1,
     false,
     "light every cell gets per step, spread over the sun channels",
+  ),
+  spec(
+    "signal",
+    1.0,
+    0.0,
+    4.0,
+    false,
+    "how loud particles are on the five signal channels",
+  ),
+  spec(
+    "tox",
+    0.3,
+    0.0,
+    1.0,
+    false,
+    "how much of an absorbed poison's worth a particle loses",
+  ),
+  spec(
+    "turf",
+    5.0,
+    1.0,
+    64.0,
+    true,
+    "how far from a death, in cells, the parent of its replacement may be",
+  ),
+  spec(
+    "roam",
+    0.01,
+    0.0,
+    1.0,
+    false,
+    "chance per step that an empty slot takes a child from anywhere instead",
+  ),
+  spec(
+    "cling",
+    4.0,
+    0.0,
+    64.0,
+    false,
+    "how hard a signal gradient pulls",
+  ),
+  spec(
+    "crowd",
+    0.02,
+    0.0,
+    1.0,
+    false,
+    "how hard crowding pushes back; it grows with the square of the crowd",
   ),
 ];
 

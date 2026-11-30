@@ -25,8 +25,8 @@ use crate::{sim::Sim, walls::Layout};
 #[derive(Parse)]
 #[pound(name = "brine")]
 pub struct Args {
-  /// Particle slots. Each takes 6 KiB of GPU memory for its network.
-  #[pound(short, long, default = "131072")]
+  /// Particle slots. Each takes 1.3 KiB of GPU memory for its network.
+  #[pound(short, long, default = "1048576")]
   n: u32,
 
   /// Cells per side of the field.

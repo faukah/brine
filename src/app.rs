@@ -31,8 +31,8 @@ const MIN_FRAME: Duration = Duration::from_millis(6);
 const HELP: &str = "drag: paint wall\nshift+drag: erase\nright/middle drag: \
                     pan\nscroll: zoom\n\nspace: pause\nR: next world   \
                     shift+R: restart\nL: next layout   C: clear walls\nF: \
-                    field glow\n[ ]: brush size\n, .: slower / faster\n0: \
-                    reset view\nH: hide this panel";
+                    field glow   B: ink on paper\n[ ]: brush size\n, .: \
+                    slower / faster\n0: reset view\nH: hide this panel";
 
 /// The texture the world is drawn to, shown by egui as an image.
 struct Target {
@@ -251,6 +251,7 @@ impl App {
         Key::C,
         Key::F,
         Key::H,
+        Key::B,
         Key::Num0,
         Key::OpenBracket,
         Key::CloseBracket,
@@ -266,6 +267,7 @@ impl App {
       clear,
       glow,
       panel,
+      paper,
       zero,
       smaller,
       larger,
@@ -291,6 +293,9 @@ impl App {
     }
     if panel {
       self.show_panel = !self.show_panel;
+    }
+    if paper {
+      self.sim.view.paper = !self.sim.view.paper;
     }
     if zero {
       self.reset_view();
@@ -532,8 +537,9 @@ impl App {
       egui::Slider::new(&mut view.field_gain, 0.0..=2.0).text("field glow"),
     );
     ui.add(
-      egui::Slider::new(&mut view.point_scale, 0.3..=3.0).text("point size"),
+      egui::Slider::new(&mut view.radius, 0.2..=2.0).text("particle size"),
     );
+    ui.checkbox(&mut view.paper, "ink on paper");
     if ui.button("reset view").clicked() {
       self.reset_view();
     }
