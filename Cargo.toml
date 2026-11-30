@@ -1,0 +1,62 @@
+[package]
+name         = "brine"
+version      = "0.1.0"
+edition      = "2024"
+publish      = false
+rust-version = "1.98.0"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = [ "derive" ] }
+eframe = { version = "0.37.0", default-features = false, features = [
+  "wgpu",
+  "wayland",
+  "x11",
+  "default_fonts",
+] }
+misstep = { version = "0.4.1", features = [ "color", "panic-hook", "pretty" ] }
+png = "0.18.1"
+pollster = "1.0.3"
+pound = "0.6.1"
+
+[lints.clippy]
+cargo       = { level = "warn", priority = -1 }
+complexity  = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+nursery     = { level = "warn", priority = -1 }
+pedantic    = { level = "warn", priority = -1 }
+perf        = { level = "warn", priority = -1 }
+style       = { level = "warn", priority = -1 }
+suspicious  = { level = "warn", priority = -1 }
+
+# Explicit restrictions rather than the blanket restriction group.
+allow_attributes_without_reason = "deny"
+clone_on_ref_ptr                = "warn"
+dbg_macro                       = "deny"
+excessive_nesting               = "warn"
+expect_used                     = "warn"
+let_underscore_future           = "deny"
+missing_safety_doc              = "deny"
+panic                           = "deny"
+rc_buffer                       = "warn"
+rc_mutex                        = "warn"
+todo                            = "deny"
+undocumented_unsafe_blocks      = "deny"
+unimplemented                   = "deny"
+unnecessary_safety_comment      = "warn"
+unused_result_ok                = "warn"
+unwrap_used                     = "deny"
+
+# Common exceptions in the organization's manifests.
+cargo_common_metadata        = "allow"
+get_unwrap                   = "allow"
+multiple_crate_versions      = "allow"
+similar_names                = "allow"
+too_long_first_doc_paragraph = "allow"
+too_many_lines               = "allow"
+
+# A simulation that moves numbers between grid cells, pixels and floats all
+# day: the casts are the point, and documenting each would bury the code.
+cast_possible_truncation = "allow"
+cast_precision_loss      = "allow"
+cast_sign_loss           = "allow"
+missing_errors_doc       = "allow"

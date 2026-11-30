@@ -1,0 +1,56 @@
+[advisories]
+ignore = [  ]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "EUPL-1.2",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+deny = [
+  { crate = "clap", reason = "Use pound for command-line parsing." },
+  { crate = "sqlx", reason = "Use cornucopia for PostgreSQL; use rusqlite only for SQLite." },
+  { crate = "dirs", reason = "Use etcetera or implement the required directory lookup directly." },
+  { crate = "zbus", reason = "Use dbus for D-Bus communication." },
+  { crate = "rand", reason = "Use getrandom for OS-provided random bytes, or allow explicitly" },
+
+  { crate = "git2", reason = "Use gix instead of libgit2 bindings." },
+  { crate = "libgit2-sys", reason = "Use gix instead of libgit2 bindings." },
+
+  { crate = "base64", reason = "Use data-encoding for base64 encoding and decoding." },
+  { crate = "sha256", reason = "Use hmac-sha256 for hashing and data-encoding for digest encoding." },
+  { crate = "sha2", reason = "Use hmac-sha256 for SHA-256 hashing." },
+
+  { crate = "anyhow", reason = "Use misstep for error handling." },
+  { crate = "color-eyre", reason = "Use misstep for error handling and reporting." },
+  { crate = "eyre", reason = "Use misstep for error handling and reporting." },
+  { crate = "thiserror", reason = "Use flub for error type definitions." },
+
+  { crate = "time", reason = "Use jiff for date and time handling." },
+  { crate = "chrono", reason = "Use jiff for date and time handling." },
+
+  { crate = "askama", reason = "Use topcoat for HTML rendering." },
+  { crate = "tera", reason = "Use topcoat for HTML rendering." },
+  { crate = "maud", reason = "Use topcoat for HTML rendering." },
+  { crate = "handlebars", reason = "Use topcoat for HTML rendering." },
+
+  { crate = "nix-archive", reason = "Use hallmark with its nar feature for NAR handling." },
+  { crate = "nix-narinfo", reason = "Use hallmark for Nix binary-cache metadata." },
+]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-git      = "deny"
+unknown-registry = "deny"
