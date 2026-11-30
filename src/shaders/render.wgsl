@@ -1,5 +1,4 @@
 // Rendering: walls and a faint field glow, then one shaded ball per live particle.
-// CA, CB, CC, CD (colour projections of the chemistry) are prepended by the host.
 struct V { cam: vec2f, scale: vec2f, viewport: vec2f, radiusPx: f32, fieldGain: f32, paper: f32, p0: f32, p1: f32, p2: f32 }
 const PAPER = vec3f(0.93, 0.915, 0.87);
 @group(0) @binding(0) var<uniform> v: V;
@@ -71,17 +70,17 @@ fn ptVS(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO 
   let ndc = d * v.scale * vec2f(1.0, -1.0);
   o.pos = vec4f(ndc + c * v.radiusPx * 2.0 / v.viewport, 0.0, 1.0);
   o.uv = c;
-  var ca = CA; var cb = CB; var cc = CC; var cd = CD;
-  var e = vec2f(0.0);
-  var m = vec2f(0.0);
-  for (var k = 0u; k < 4u; k++) {
-    e += vec2f(dot(gn[ii].e[k], ca[k]), dot(gn[ii].e[k], cb[k]));
-    m += vec2f(dot(gn[ii].v[k], cc[k]), dot(gn[ii].v[k], cd[k]));
-  }
-  // body: its line of descent, paler the more it is pulled around. stripe: what it eats.
+  // body: which signals it calls on, since those decide the company it keeps. stripe: its line of descent.
   let val = 0.65 + 0.35 * clamp(p.energy * 2.0, 0.0, 1.0);
-  o.col = hsv(p.hue, clamp(0.45 + length(m) * 1.4, 0.45, 1.0), val);
-  o.band = hsv(atan2(e.y, e.x) / 6.2831853 + 0.5, clamp(length(e) * 2.2, 0.2, 1.0), val);
+  let s0 = gn[ii].s[0];
+  let s1 = gn[ii].s[1].x;
+  let call = s0.x * vec2f(1.0, 0.0) + s0.y * vec2f(0.309, 0.951) + s0.z * vec2f(-0.809, 0.588)
+           + s0.w * vec2f(-0.809, -0.588) + s1 * vec2f(0.309, -0.951);
+  let loud = max(s0.x + s0.y + s0.z + s0.w + s1, 1e-3);
+  o.col = hsv(atan2(call.y, call.x) / 6.2831853 + 0.5 + 0.05 * (p.hue - 0.5), clamp(0.35 + length(call) / loud, 0.35, 1.0), val);
+  // a bite that lands shows: the biter flashes white for the step
+  if ((p.flags & 4u) != 0u) { o.col = mix(o.col, vec3f(1.0), 0.6); }
+  o.band = hsv(p.hue, 0.9, val);
   o.axis = vec2f(cos(p.heading), -sin(p.heading));
   return o;
 }

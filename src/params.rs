@@ -34,7 +34,7 @@ const fn spec(
   }
 }
 
-pub const COUNT: usize = 30;
+pub const COUNT: usize = 37;
 
 /// Floats that bring the block of tunables up to the 16-byte boundary the
 /// shader's arrays start on.
@@ -75,7 +75,7 @@ pub const SPECS: [Spec; COUNT] = [
     0.005,
     0.5,
     true,
-    "max fraction of the local cell a particle absorbs per step",
+    "most of its cell's food a particle takes in per step",
   ),
   spec(
     "basal",
@@ -102,36 +102,36 @@ pub const SPECS: [Spec; COUNT] = [
     "energy per step per speed squared",
   ),
   spec(
-    "friction",
-    0.85,
-    0.5,
-    0.99,
-    false,
-    "velocity kept each step",
-  ),
-  spec(
-    "force_gain",
-    0.1,
-    0.0,
-    0.5,
-    false,
-    "how hard chemistry pushes along field gradients",
-  ),
-  spec(
-    "max_speed",
-    2.0,
+    "turn",
     0.25,
-    4.0,
+    0.0,
+    1.5,
     false,
-    "speed limit in cells per step",
+    "radians a particle of middling agility turns per step",
+  ),
+  spec(
+    "fan",
+    0.6,
+    0.05,
+    1.5,
+    false,
+    "angle between the middle feeler and the outer two, in radians",
+  ),
+  spec(
+    "speed",
+    0.6,
+    0.0,
+    2.0,
+    false,
+    "cells a particle of middling pace moves per step",
   ),
   spec(
     "noise",
-    0.003,
+    0.02,
     0.0,
-    0.3,
+    2.0,
     false,
-    "brownian jitter in cells per step",
+    "random wobble of the heading per step, in radians",
   ),
   spec(
     "split_min_e",
@@ -163,7 +163,7 @@ pub const SPECS: [Spec; COUNT] = [
     200.0,
     50000.0,
     true,
-    "steps; upkeep and death hazard grow with (age / this)^2",
+    "steps; the chance of dying grows with (age / this)^2",
   ),
   spec(
     "mut_w",
@@ -195,7 +195,7 @@ pub const SPECS: [Spec; COUNT] = [
     0.1,
     20.0,
     true,
-    "sharpness of gradient sensing",
+    "how much food counts when steering",
   ),
   spec(
     "hazard",
@@ -207,7 +207,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "field_init",
-    0.3,
+    0.1,
     0.0,
     2.0,
     false,
@@ -223,7 +223,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "sun",
-    0.003,
+    0.008,
     1e-4,
     0.05,
     true,
@@ -235,7 +235,7 @@ pub const SPECS: [Spec; COUNT] = [
     1e-5,
     0.1,
     true,
-    "field level below which gradients fade out",
+    "food level below which a feeler stops telling more from less",
   ),
   spec(
     "heat",
@@ -255,7 +255,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "ambient",
-    0.012,
+    0.0,
     0.0,
     0.1,
     false,
@@ -295,19 +295,79 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "cling",
-    4.0,
+    16.0,
     0.0,
     64.0,
     false,
-    "how hard a signal gradient pulls",
+    "how much a signal counts when steering",
   ),
   spec(
     "crowd",
-    0.02,
+    0.01,
     0.0,
     1.0,
     false,
-    "how hard crowding pushes back; it grows with the square of the crowd",
+    "how much crowding counts against a spot when steering; it grows with the \
+     square of the crowd",
+  ),
+  spec(
+    "spring",
+    0.35,
+    0.0,
+    1.0,
+    false,
+    "how much of the way back to its resting length a bond pulls per step",
+  ),
+  spec(
+    "firm",
+    0.5,
+    0.0,
+    1.0,
+    false,
+    "how hard particles that overlap push each other apart",
+  ),
+  spec(
+    "bite",
+    0.02,
+    0.0,
+    0.5,
+    true,
+    "most energy one bite takes, off a stranger far poorer than the biter; a \
+     twentieth of it is what trying costs",
+  ),
+  spec(
+    "spoils",
+    0.5,
+    0.0,
+    1.0,
+    false,
+    "share of a bite the biter keeps; the rest is spilt as waste",
+  ),
+  spec(
+    "share",
+    0.1,
+    0.0,
+    1.0,
+    false,
+    "most of the difference in energy a particle gives per step to one it \
+     holds",
+  ),
+  spec(
+    "heed",
+    1.0,
+    0.0,
+    8.0,
+    false,
+    "how much the nearest stranger and the drag of bonds count when steering",
+  ),
+  spec(
+    "touch",
+    1.0,
+    0.0,
+    1.0,
+    false,
+    "above a half, particles shove, hold, feed and bite each other; below, \
+     they meet only through the field",
   ),
 ];
 

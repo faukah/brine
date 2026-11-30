@@ -2,9 +2,9 @@
 //!
 //! A step is three compute passes over shared buffers:
 //!
-//! 1. `particle.wgsl`: every live particle reads the field, runs its own
-//!    recurrent net, eats, excretes, writes and moves, leaving its field
-//!    changes in a fixed-point delta buffer.
+//! 1. `particle.wgsl`: every live particle reads the field and its neighbours,
+//!    runs its own recurrent net, eats, excretes, writes, holds on, shares,
+//!    bites and moves, leaving its field changes in a fixed-point delta buffer.
 //! 2. `birth.wgsl`: every dead slot looks for a parent that wants to split and
 //!    becomes its mutated child.
 //! 3. `field.wgsl`: the field takes the deltas, diffuses, decays and gets its
@@ -12,8 +12,14 @@
 //!
 //! The field is 16 channels in four `rgba32float` textures, ping-ponged
 //! between two sets; `parity` says which set is current.
+//!
+//! Particles never read each other's live state. They find each other
+//! through a per-cell table of who was there when the last step ended, read
+//! a snapshot of where and how everyone was then, and act on each other
+//! through a mailbox of fixed-point sums that its owner empties on its turn.
+//! Table and snapshot are ping-ponged like the field.
 
-use core::{array, fmt::Write as _};
+use core::array;
 use std::sync::{
   Arc,
   atomic::{AtomicU8, Ordering},
@@ -30,20 +36,26 @@ use crate::{
 };
 
 /// `u32` words of network weights per particle, four int8 weights each.
-const WORDS: u64 = 330;
+const WORDS: u64 = 395;
 /// Size of the shader's `P` (particle state) and `Gn` (chemistry) structs.
-const P_BYTES: u64 = 48;
+const P_BYTES: u64 = 64;
 const GN_BYTES: u64 = 160;
 /// Recurrent state per particle: five `vec4f`.
 const MIND_BYTES: u64 = 80;
+/// Position, energy and hue of a particle as the last step left it.
+const SNAP_BYTES: u64 = 16;
+/// Tug, energy and tug count sent to a particle by others.
+const MAIL_BYTES: u64 = 16;
+/// Particles a cell lists for its neighbours to find.
+const TABLE_SLOTS: u64 = 4;
 const CHANNELS: u64 = 16;
-const K_SUN: usize = 12;
+const K_SUN: usize = 24;
 /// Channels the suns feed; the rest only life fills.
 const SUN_CH: usize = 6;
 const STATS_BYTES: u64 = 64;
 
 /// Largest network a particle can evolve, in weights.
-pub const MAX_WEIGHTS: u32 = 1320;
+pub const MAX_WEIGHTS: u32 = 1580;
 
 /// Bytes of GPU memory the network weights of `n` particles take.
 pub const fn weight_bytes(n: u32) -> u64 {
@@ -65,8 +77,8 @@ pub fn device_descriptor(
       max_storage_buffer_binding_size: need.max(128 << 20),
       max_buffer_size: need.max(256 << 20),
       max_texture_dimension_2d: 8192,
-      // The particle pass alone binds ten.
-      max_storage_buffers_per_shader_stage: 10,
+      // The particle pass alone binds fifteen.
+      max_storage_buffers_per_shader_stage: 16,
       ..wgpu::Limits::default()
     },
     ..Default::default()
@@ -150,6 +162,10 @@ pub struct Stats {
   pub splitters: f32,
   pub spawns:    f32,
   pub speed:     f32,
+  /// Others each particle holds on to.
+  pub bonds:     f32,
+  pub biters:    f32,
+  pub givers:    f32,
 }
 
 /// Camera and look.
@@ -315,30 +331,11 @@ fn make_suns(seed: u32, g: u32) -> [Sun; K_SUN] {
       swing,
       rate,
       phase,
-      sigma: 0.05_f64.mul_add(rng.next(), 0.025) * g,
+      sigma: 0.02_f64.mul_add(rng.next(), 0.011) * g,
       power: 0.8_f64.mul_add(rng.next(), 0.6),
       ch: (k % SUN_CH) as u32,
     }
   })
-}
-
-/// Colour projections of the chemistry, as WGSL constants.
-fn palette() -> String {
-  let mut rng = Rng::new(90210);
-  let mut out = String::new();
-  for name in ["CA", "CB", "CC", "CD"] {
-    let rows: Vec<String> = (0..4)
-      .map(|_| {
-        let v: Vec<String> = (0..4)
-          .map(|_| format!("{:.4}", rng.next().mul_add(2.0, -1.0)))
-          .collect();
-        format!("vec4f({})", v.join(", "))
-      })
-      .collect();
-    // Writing to a String cannot fail.
-    _ = writeln!(out, "const {name} = array<vec4f, 4>({});", rows.join(", "));
-  }
-  out
 }
 
 pub struct Sim {
@@ -370,6 +367,7 @@ pub struct Sim {
   /// Per cell, a particle there that is ready to split.
   ready_buf:   wgpu::Buffer,
   occ:         [wgpu::Buffer; 2],
+  mail_buf:    wgpu::Buffer,
   walls_tex:   wgpu::Texture,
 
   pipe_particles:  wgpu::ComputePipeline,
@@ -435,6 +433,12 @@ impl Sim {
     let ready_buf = buffer("ready", cells * 4, storage | copy_dst);
     let occ =
       [0, 1].map(|_| buffer("occupancy", cells * 4, storage | copy_dst));
+    let table =
+      [0, 1].map(|_| buffer("table", cells * TABLE_SLOTS * 4, storage));
+    let snap =
+      [0, 1].map(|_| buffer("snapshot", u64::from(n) * SNAP_BYTES, storage));
+    let mail_buf =
+      buffer("mail", u64::from(n) * MAIL_BYTES, storage | copy_dst);
     let stats_buf = buffer(
       "stats",
       STATS_BYTES,
@@ -513,10 +517,7 @@ impl Sim {
       module("particles", include_str!("shaders/particle.wgsl"));
     let mod_birth = module("birth", include_str!("shaders/birth.wgsl"));
     let mod_field = module("field", include_str!("shaders/field.wgsl"));
-    let mod_render = module(
-      "render",
-      &format!("{}\n{}", palette(), include_str!("shaders/render.wgsl")),
-    );
+    let mod_render = module("render", include_str!("shaders/render.wgsl"));
 
     let compute = wgpu::ShaderStages::COMPUTE;
     let field_in = Slot::Texture(filterable);
@@ -538,6 +539,11 @@ impl Sim {
       Slot::Texture(true),
       Slot::Storage,
       Slot::Storage,
+      Slot::ReadOnly,
+      Slot::Storage,
+      Slot::ReadOnly,
+      Slot::Storage,
+      Slot::Storage,
     ]);
     let lay_birth = layout(device, "birth", compute, &[
       Slot::Uniform,
@@ -548,6 +554,9 @@ impl Sim {
       Slot::Storage,
       Slot::Storage,
       Slot::Texture(true),
+      Slot::Storage,
+      Slot::Storage,
+      Slot::Storage,
       Slot::Storage,
       Slot::Storage,
     ]);
@@ -645,8 +654,9 @@ impl Sim {
       }),
     );
 
-    // Parity p: field[p] is current and field[1 - p] is next; occ[p] is the
-    // previous step's occupancy and occ[1 - p] the one being counted.
+    // Parity p: field[p] is current and field[1 - p] is next; occ[p], table[p]
+    // and snap[p] are what the previous step left and their other halves
+    // what this one fills in.
     let views =
       |p: usize| field[p].iter().map(wgpu::BindingResource::TextureView);
     let walls_res = || wgpu::BindingResource::TextureView(&walls_view);
@@ -667,6 +677,11 @@ impl Sim {
       r.push(walls_res());
       r.push(mind.as_entire_binding());
       r.push(ready_buf.as_entire_binding());
+      r.push(table[p].as_entire_binding());
+      r.push(table[1 - p].as_entire_binding());
+      r.push(snap[p].as_entire_binding());
+      r.push(snap[1 - p].as_entire_binding());
+      r.push(mail_buf.as_entire_binding());
       bind(device, "particles", &lay_particles, r)
     });
     let bg_birth = [0_usize, 1].map(|p| {
@@ -681,6 +696,9 @@ impl Sim {
         walls_res(),
         mind.as_entire_binding(),
         ready_buf.as_entire_binding(),
+        table[1 - p].as_entire_binding(),
+        snap[1 - p].as_entire_binding(),
+        mail_buf.as_entire_binding(),
       ])
     });
     let bg_field = [0_usize, 1].map(|p| {
@@ -724,7 +742,7 @@ impl Sim {
       view: View {
         centre:     [half, half],
         zoom:       1.0,
-        field_gain: 0.2,
+        field_gain: 0.06,
         radius:     0.5,
         paper:      false,
       },
@@ -741,6 +759,7 @@ impl Sim {
       delta_buf,
       ready_buf,
       occ,
+      mail_buf,
       walls_tex,
       pipe_particles,
       pipe_birth,
@@ -873,6 +892,7 @@ impl Sim {
     encoder.clear_buffer(&self.stats_buf, 0, None);
     encoder.clear_buffer(&self.delta_buf, 0, None);
     encoder.clear_buffer(&self.ready_buf, 0, None);
+    encoder.clear_buffer(&self.mail_buf, 0, None);
     for occ in &self.occ {
       encoder.clear_buffer(occ, 0, None);
     }
@@ -1045,6 +1065,9 @@ impl Sim {
       splitters: a[7] / alive,
       spawns:    a[8] / steps,
       speed:     a[9] / 64.0 / alive,
+      bonds:     a[10] / alive,
+      biters:    a[11] / alive,
+      givers:    a[12] / alive,
     };
     Ok(())
   }

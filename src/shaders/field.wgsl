@@ -2,7 +2,7 @@
 struct Sun { pos: vec2f, inv: f32, power: f32, ch: u32, p0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read_write> dl: array<i32>;
-@group(0) @binding(2) var<uniform> suns: array<Sun, 12>;
+@group(0) @binding(2) var<uniform> suns: array<Sun, K_SUN>;
 @group(0) @binding(3) var s0: texture_2d<f32>;
 @group(0) @binding(4) var s1: texture_2d<f32>;
 @group(0) @binding(5) var s2: texture_2d<f32>;

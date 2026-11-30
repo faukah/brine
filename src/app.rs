@@ -516,6 +516,9 @@ impl App {
       row("speed", format!("{:.3}", s.speed));
       row("want to split", format!("{:.0}%", s.splitters * 100.0));
       row("writing", format!("{:.0}%", s.writers * 100.0));
+      row("bonds each", format!("{:.2}", s.bonds));
+      row("giving", format!("{:.0}%", s.givers * 100.0));
+      row("biting", format!("{:.0}%", s.biters * 100.0));
       row("ms / step", format!("{:.2}", self.step_ms));
     });
     ui.separator();

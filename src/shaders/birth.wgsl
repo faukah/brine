@@ -9,6 +9,21 @@
 @group(0) @binding(7) var walls: texture_2d<f32>;
 @group(0) @binding(8) var<storage, read_write> hs: array<vec4f>;
 @group(0) @binding(9) var<storage, read_write> ready: array<atomic<u32>>;
+@group(0) @binding(10) var<storage, read_write> tabCur: array<u32>;
+@group(0) @binding(11) var<storage, read_write> snapCur: array<vec4f>;
+@group(0) @binding(12) var<storage, read_write> mail: array<atomic<i32>>;
+
+// A newborn takes its slot: it signs in to its cell and leaves a snapshot marked as new, so that anyone still
+// holding on to the slot's last owner lets go, and whatever mail that one had coming is thrown away.
+fn settle(i: u32, p: P) {
+  let c = wrapCell(vec2i(floor(p.pos)));
+  let ci = u32(c.y) * G + u32(c.x);
+  let seat = atomicAdd(&occCur[ci], 1u);
+  if (seat < KT) { tabCur[ci * KT + seat] = i; }
+  snapCur[i] = vec4f(p.pos, p.energy, p.hue + 2.0);
+  for (var k = 0u; k < 4u; k++) { atomicStore(&mail[i * 4u + k], 0); }
+  ps[i] = p;
+}
 
 // chemistry is a tradeoff over the ten food channels: zero mean, unit norm
 fn normE(i: u32) {
@@ -65,6 +80,7 @@ fn spawn(i: u32, s0: u32, gseed: u32, pos: vec2f) {
   p.h = 4u + u32(rs(&g) * 17.0);
   p.hue = rs(&g);
   p.range = exp(rs(&g) * 2.77);
+  p.bond = vec4u(0u);
   let wb = i * WORDS;
   for (var w = 0u; w < WORDS; w++) { wt[wb + w] = pcg(g ^ (w * 0x9E3779B9u)); }
   for (var k = 0u; k < 4u; k++) {
@@ -73,14 +89,14 @@ fn spawn(i: u32, s0: u32, gseed: u32, pos: vec2f) {
     gn[i].v[k] = vec4f(rn(&g), rn(&g), rn(&g), rn(&g)) * 0.4;
   }
   // Each newcomer is loud on a random few of the five signal channels and drawn to those, the way cells that
-  // stick to their own kind sort into tissues; the other channels may pull it either way. All of it then
-  // mutates like any other chemistry.
+  // stick to their own kind sort into tissues; the other channels mostly put it off. All of it then mutates
+  // like any other chemistry.
   var loud: array<f32, 5>;
   var pull: array<f32, 5>;
   let sure = u32(rs(&g) * 5.0);
   for (var k = 0u; k < 5u; k++) {
     loud[k] = f32(rs(&g) < 0.4 || k == sure);
-    pull[k] = mix(rn(&g) * 0.5, 0.6 + 0.4 * rs(&g), loud[k]);
+    pull[k] = mix(-0.3 + rn(&g) * 0.3, 0.6 + 0.4 * rs(&g), loud[k]);
   }
   gn[i].s[0] = vec4f(loud[0], loud[1], loud[2], loud[3]);
   gn[i].s[1] = vec4f(loud[4], 0.0, 0.0, 0.0);
@@ -89,7 +105,7 @@ fn spawn(i: u32, s0: u32, gseed: u32, pos: vec2f) {
   normE(i);
   normV(i);
   for (var j = 0u; j < HV4; j++) { hs[i * HV4 + j] = vec4f(0.0); }
-  ps[i] = p;
+  settle(i, p);
 }
 
 fn mutWord(w: u32, h: u32) -> u32 {
@@ -156,7 +172,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let pp = ps[parent];
   var p: P;
-  var q = pp.pos + (vec2f(rs(&rng), rs(&rng)) - 0.5) * 3.0;
+  var q = pp.pos + (vec2f(rs(&rng), rs(&rng)) - 0.5) * 2.0;
   q = min(q - floor(q / GF) * GF, vec2f(GF - 0.001));
   if (textureLoad(walls, wrapCell(vec2i(floor(q))), 0).r > 0.5) { q = pp.pos; }
   p.pos = q;
@@ -166,6 +182,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   p.flags = 1u;
   p.childE = 0.0;
   p.heading = pp.heading;
+  // born holding on to its parent; whether it stays is up to its net
+  p.bond = vec4u(select(0u, parent + 1u, u.touch > 0.5), 0u, 0u, 0u);
 
   // mutated chemistry
   var mc = u.mutChem;
@@ -200,8 +218,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     wt[wb + w] = word;
   }
 
-  let c = wrapCell(vec2i(floor(p.pos)));
-  atomicAdd(&occCur[u32(c.y) * G + u32(c.x)], 1u);
   atomicAdd(&stats[1], 1u);
-  ps[i] = p;
+  settle(i, p);
 }

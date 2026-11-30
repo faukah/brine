@@ -172,7 +172,8 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
       println!(
         "step {step:>7}  pop {:>7.0}  births {:>6.1}  deaths {:>6.1}  E \
          {:.2}  weights {:>4.0}  age {:>5.0}  split {:>2.0}%  write \
-         {:>2.0}%  speed {:.3}  {rate:.0} steps/s",
+         {:>2.0}%  speed {:.3}  bonds {:.2}  bite {:>2.0}%  give {:>2.0}%  \
+         {rate:.0} steps/s",
         s.pop,
         s.births,
         s.deaths,
@@ -182,6 +183,9 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
         s.splitters * 100.0,
         s.writers * 100.0,
         s.speed,
+        s.bonds,
+        s.biters * 100.0,
+        s.givers * 100.0,
       );
     }
     if let Some(n) = shot_every

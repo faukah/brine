@@ -1,4 +1,4 @@
-// Pass A: every live particle senses, thinks, eats, excretes, writes, moves.
+// Pass A: every live particle senses, thinks, eats, excretes, writes, holds on, shares, bites and moves.
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read_write> ps: array<P>;
 @group(0) @binding(2) var<storage, read> gn: array<Gn>;
@@ -16,14 +16,39 @@
 @group(0) @binding(14) var walls: texture_2d<f32>;
 @group(0) @binding(15) var<storage, read_write> hs: array<vec4f>;
 @group(0) @binding(16) var<storage, read_write> ready: array<atomic<u32>>;
+// Who was in each cell, and where and how everyone was, when the last step ended. Particles act on each other
+// through these and through the mail, never on each other's live state.
+@group(0) @binding(17) var<storage, read> tabPrev: array<u32>;
+@group(0) @binding(18) var<storage, read_write> tabCur: array<u32>;
+@group(0) @binding(19) var<storage, read> snapPrev: array<vec4f>; // pos, energy (below zero: dead), hue (+2: born last step)
+@group(0) @binding(20) var<storage, read_write> snapCur: array<vec4f>;
+@group(0) @binding(21) var<storage, read_write> mail: array<atomic<i32>>; // per particle: tug x, tug y, energy, tugs
+
+const GRASP: f32 = 1.5; // how far a particle can reach to hold or bite, in cells
+const BODY: f32 = 0.6;  // how far apart two that touch sit, and how long a bond at rest is
+const SNAP: f32 = 4.0;  // a bond stretched past this breaks
 
 fn loadAll(c: vec2i) -> array<vec4f, 4> {
   return array<vec4f, 4>(textureLoad(f0, c, 0), textureLoad(f1, c, 0), textureLoad(f2, c, 0), textureLoad(f3, c, 0));
+}
+// How much particle i likes what a feeler finds: food counts by its logarithm, so faint trails still lead
+// somewhere; signals count plainly, so a crowd calls louder than one; crowding counts against, by its square.
+fn taste(i: u32, f: array<vec4f, 4>) -> f32 {
+  var like = 0.0;
+  for (var k = 0u; k < 4u; k++) {
+    let food = log(vec4f(1.0) + f[k] / u.senseEps) * u.senseGain;
+    like += dot(gn[i].v[k], mix(f[k] * u.cling, food, foodMask(k)));
+  }
+  return like - u.crowd * f[3].w * f[3].w;
 }
 fn sampAll(uv: vec2f) -> array<vec4f, 4> {
   return array<vec4f, 4>(
     textureSampleLevel(f0, samp, uv, 0.0), textureSampleLevel(f1, samp, uv, 0.0),
     textureSampleLevel(f2, samp, uv, 0.0), textureSampleLevel(f3, samp, uv, 0.0));
+}
+fn post(j: u32, slot: u32, v: f32) {
+  let q = i32(round(v * SCALE));
+  if (q != 0) { atomicAdd(&mail[j * 4u + slot], q); }
 }
 
 @compute @workgroup_size(64)
@@ -31,23 +56,35 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= N) { return; }
   var p = ps[i];
-  if ((p.flags & 1u) == 0u) { return; }
+  if ((p.flags & 1u) == 0u) {
+    snapCur[i] = vec4f(0.0, 0.0, -1.0, 0.0);
+    return;
+  }
   var rng = pcg(i ^ pcg(u.step + u.seed * 7919u));
   var waste = 0.0;
 
+  // what the others did to this one since its last turn: tugs on bonds, gifts and bites
+  let mb = i * 4u;
+  let tug = vec2f(f32(atomicExchange(&mail[mb], 0)), f32(atomicExchange(&mail[mb + 1u], 0))) / SCALE;
+  let got = f32(atomicExchange(&mail[mb + 2u], 0)) / SCALE;
+  let tugs = f32(atomicExchange(&mail[mb + 3u], 0));
+  p.energy += got;
+  p.flags = 1u;
+
   // a dead slot took our offspring last step: pay for it now
-  if (atomicLoad(&claim[i]) != 0u) {
+  let kid = atomicLoad(&claim[i]);
+  if (kid != 0u) {
     atomicStore(&claim[i], 0u);
     p.energy -= p.childE + u.splitCost;
     waste += u.splitCost;
   }
-  p.flags = 1u;
 
   let cell = wrapCell(vec2i(floor(p.pos)));
   let ci = u32(cell.y) * G + u32(cell.x);
   if (textureLoad(walls, cell, 0).r > 0.5) {
     p.flags = 0u;
     ps[i] = p;
+    snapCur[i] = vec4f(0.0, 0.0, -1.0, 0.0);
     atomicAdd(&stats[2], 1u);
     return;
   }
@@ -74,39 +111,87 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     fsum += dot(fd[k], vec4f(1.0));
   }
   let h = p.h;
-  let np = f32(h * (24u + h + OUT));
+  let np = f32(h * (IN_V4 * 4u + h + OUT));
   let cost = u.basal + u.paramCost * np + u.moveCost * dot(p.vel, p.vel);
 
-  // ---- sense: gradients at the evolved range ----
-  let uv = p.pos / GF;
-  let dr = p.range / GF;
-  var xp = sampAll(uv + vec2f(dr, 0.0));
-  var xm = sampAll(uv - vec2f(dr, 0.0));
-  var yp = sampAll(uv + vec2f(0.0, dr));
-  var ym = sampAll(uv - vec2f(0.0, dr));
-  var x: array<vec4f, 6>;
-  var force = vec2f(0.0);
-  let slope = u.cling / (2.0 * p.range);
-  for (var k = 0u; k < 4u; k++) {
-    // food: relative (Weber-law) gradients, so faint trails still give a direction
-    let rx = tanh((xp[k] - xm[k]) / (xp[k] + xm[k] + vec4f(u.senseEps)) * u.senseGain);
-    let ry = tanh((yp[k] - ym[k]) / (yp[k] + ym[k] + vec4f(u.senseEps)) * u.senseGain);
-    // signals: plain gradients, so the pull grows with how many are calling and a crowd can hold together
-    let ax = clamp((xp[k] - xm[k]) * slope, vec4f(-1.0), vec4f(1.0));
-    let ay = clamp((yp[k] - ym[k]) * slope, vec4f(-1.0), vec4f(1.0));
-    let food = foodMask(k);
-    let gx = mix(ax, rx, food);
-    let gy = mix(ay, ry, food);
-    x[k] = c[k] / (vec4f(1.0) + c[k]) * 2.0 - 1.0;
-    let v = gn[i].v[k];
-    force += vec2f(dot(v, gx), dot(v, gy));
+  // ---- company: lean away from anyone touching, and find the nearest it has no hold on ----
+  var push = vec2f(0.0);
+  var nd = 1e9;
+  var nj = N;
+  var nv = vec2f(0.0);
+  var ns = vec4f(0.0);
+  // with touch off nobody finds anybody, and all that is left is the field
+  let cells = select(0, 9, u.touch > 0.5);
+  for (var k = 0; k < cells; k++) {
+    let cc = wrapCell(cell + vec2i(k % 3 - 1, k / 3 - 1));
+    let cb = u32(cc.y) * G + u32(cc.x);
+    let cnt = min(occPrev[cb], KT);
+    for (var s = 0u; s < cnt; s++) {
+      let j = tabPrev[cb * KT + s];
+      if (j == i) { continue; }
+      let sj = snapPrev[j];
+      let d = toward(p.pos, sj.xy);
+      let r = length(d);
+      if (r < BODY) {
+        // two on the same spot part in whatever direction their numbers say
+        let a = f32(pcg(i) & 1023u) * 0.00613592;
+        push -= select(d / max(r, 1e-3), vec2f(cos(a), sin(a)), r < 0.01) * (BODY - r);
+      }
+      if (r < nd && !any(p.bond == vec4u(j + 1u))) { nd = r; nj = j; nv = d; ns = sj; }
+    }
   }
-  // everything else a particle knows, in its own frame so that behaviour does not depend on compass direction
+  let met = nj != N && nd < GRASP;
+
+  // ---- bonds: let go of the dead and the far; each of the rest pulls both ends to where they just touch ----
+  var pull = tug;
+  var links = 0u;
+  var theirs = vec4f(1e9); // energy of each one it holds
+  for (var b = 0u; b < 4u; b++) {
+    let jb = p.bond[b];
+    if (jb == 0u) { continue; }
+    let sj = snapPrev[jb - 1u];
+    let d = toward(p.pos, sj.xy);
+    let r = length(d);
+    // a slot whose owner was born last step holds a stranger now
+    if (sj.z <= 0.0 || sj.w >= 2.0 || r > SNAP) { p.bond[b] = 0u; continue; }
+    links++;
+    theirs[b] = sj.z;
+    let s = d * ((r - BODY) / max(r, 0.05));
+    pull += s;
+    post(jb - 1u, 0u, -s.x);
+    post(jb - 1u, 1u, -s.y);
+    atomicAdd(&mail[(jb - 1u) * 4u + 3u], 1);
+  }
+  // the child born last step holds on to this one; hold it back, if a hand is free
+  if (kid != 0u && cells > 0) {
+    for (var b = 0u; b < 4u; b++) {
+      if (p.bond[b] == 0u) { p.bond[b] = kid; break; }
+    }
+  }
+  let drag = pull / max(f32(links) + tugs, 1.0);
+
+  // ---- sense: three feelers ahead, fanned out, each as far as this one's range ----
   let fwd = vec2f(cos(p.heading), sin(p.heading));
   let side = vec2f(-fwd.y, fwd.x);
-  x[4] = vec4f(dot(force, fwd) * 0.5, dot(force, side) * 0.5, length(p.vel), tanh((gain - cost) * 200.0));
+  let cf = cos(u.fan);
+  let sf = sin(u.fan);
+  let reach = p.range / GF;
+  let uv = p.pos / GF;
+  var likeL = taste(i, sampAll(uv + (fwd * cf - side * sf) * reach));
+  var likeC = taste(i, sampAll(uv + fwd * reach));
+  var likeR = taste(i, sampAll(uv + (fwd * cf + side * sf) * reach));
+  var x: array<vec4f, 8>;
+  for (var k = 0u; k < 4u; k++) { x[k] = c[k] / (vec4f(1.0) + c[k]) * 2.0 - 1.0; }
+  // everything else a particle knows, in its own frame so that behaviour does not depend on compass direction
+  x[4] = vec4f(tanh(likeC - 0.5 * (likeL + likeR)), tanh(likeR - likeL), length(p.vel), tanh((gain - cost + got) * 200.0));
   let near = f32(occPrev[ci]);
   x[5] = vec4f(tanh(p.energy * 0.5) * 2.0 - 1.0, tanh(p.age / u.ageScale) * 2.0 - 1.0, near / (near + 2.0) * 2.0 - 1.0, 1.0);
+  // the nearest it does not hold: how close, how alike in descent, how much richer; and how many it holds
+  let close = select(0.0, 1.0 - nd / GRASP, met);
+  let nhat = nv / max(nd, 0.05);
+  let kin = 1.0 - 4.0 * abs(fract(ns.w - p.hue + 0.5) - 0.5);
+  x[6] = vec4f(close * 2.0 - 1.0, select(0.0, kin, met), select(0.0, tanh(ns.z - p.energy), met), f32(links) * 0.5 - 1.0);
+  x[7] = vec4f(dot(nhat, fwd) * close, dot(nhat, side) * close, tanh(dot(drag, fwd)), tanh(dot(drag, side)));
 
   // ---- the particle's own recurrent net ----
   let wb = i * WORDS;
@@ -123,16 +208,55 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let bh = wb + WX + k * HV4;
     var ah = 0.0;
     for (var j = 0u; j < nh; j++) { ah += dot(unpack4x8snorm(wt[bh + j]), prev[j]); }
-    hid[k >> 2u][k & 3u] = tanh(ax * 0.6123724 + ah * gh); // 3 / sqrt(24 inputs)
+    hid[k >> 2u][k & 3u] = tanh(ax * 0.5303301 + ah * gh); // 3 / sqrt(32 inputs)
   }
   for (var j = 0u; j < HV4; j++) { hs[sb + j] = hid[j]; }
-  var o: array<f32, 22>;
+  var o: array<f32, 27>;
   let go = 4.0 / sqrt(f32(h));
   for (var q = 0u; q < OUT; q++) {
     let b = wb + WX + WH + q * HV4;
     var acc = 0.0;
     for (var j = 0u; j < nh; j++) { acc += dot(unpack4x8snorm(wt[b + j]), hid[j]); }
     o[q] = acc * go;
+  }
+
+  // ---- hands: let go of everyone, or give to those it holds and take hold of the nearest ----
+  var gave = 0u;
+  var gripped = false;
+  if (o[22] < -2.0) {
+    p.bond = vec4u(0u);
+  } else {
+    let rate = u.share * 0.5 * max(tanh(o[23]), 0.0);
+    var spent = 0.0;
+    for (var b = 0u; b < 4u; b++) {
+      if (p.bond[b] != 0u && theirs[b] < p.energy && rate > 0.0) {
+        let g = rate * (p.energy - theirs[b]);
+        post(p.bond[b] - 1u, 2u, g);
+        spent += g;
+        gave = 1u;
+      }
+    }
+    p.energy -= spent;
+    if (o[22] > 1.0 && met) {
+      for (var b = 0u; b < 4u; b++) {
+        if (p.bond[b] == 0u) { p.bond[b] = nj + 1u; gripped = true; break; }
+      }
+    }
+  }
+  // ---- teeth: bite the nearest it does not hold. A bite takes more the more the biter, with everyone it
+  // holds behind it, outweighs the bitten, and nothing from an equal or from its own kind; part of it feeds,
+  // the rest is spilt. Trying costs either way. ----
+  var bit = 0u;
+  if (o[24] > 1.0 && met && !gripped) {
+    var heft = p.energy;
+    for (var b = 0u; b < 4u; b++) { heft += select(0.0, theirs[b], theirs[b] < 1e8); }
+    let edge = clamp((heft - ns.z) / max(heft, 1e-3), 0.0, 1.0) * smoothstep(0.6, 0.2, kin);
+    let take = min(u.bite * edge, 0.25 * ns.z);
+    post(nj, 2u, -take);
+    p.energy += take * u.spoils - u.bite * 0.05;
+    waste += take * (1.0 - u.spoils) + u.bite * 0.05;
+    if (take > 0.0) { p.flags |= 4u; } // for the renderer
+    bit = 1u;
   }
 
   // ---- energy books ----
@@ -163,7 +287,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let say4 = gn[i].s[1].x * u.signal * (0.2 + 1.8 / (1.0 + exp(-o[18])));
   far[2] += vec4f(0.0, 0.0, say.x, say.y) * (vec4f(1.0) - u.decay[2]);
   far[3] += vec4f(say.z, say.w, say4, 0.0) * (vec4f(1.0) - u.decay[3]);
-  var tc = wrapCell(vec2i(floor(p.pos + (fwd * tanh(o[20]) + side * tanh(o[21])) * AIM)));
+  var tc = wrapCell(vec2i(floor(p.pos + fwd * (tanh(o[20]) * AIM))));
   if (textureLoad(walls, tc, 0).r > 0.5) { tc = cell; }
   let tb = (u32(tc.y) * G + u32(tc.x)) * 16u;
   for (var k = 0u; k < 4u; k++) {
@@ -183,39 +307,50 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (p.energy > 0.0) {
       for (var k = 0u; k < 4u; k++) { delta[k] += fd[k] * (p.energy / max(fsum, 1e-6)); }
     }
+    snapCur[i] = vec4f(p.pos, -1.0, 0.0);
     atomicAdd(&stats[2], 1u);
   } else {
     // ---- split gate + how much energy the child gets ----
     if (o[0] > 0.0 && p.energy > u.splitMinE) {
-      p.flags = 3u;
+      p.flags |= 2u;
       p.childE = (p.energy - u.splitCost) * clamp(1.0 / (1.0 + exp(-o[1])), 0.1, 0.9);
       atomicAdd(&stats[7], 1u);
     }
-    // ---- move: chemistry pulls along gradients, as hard as the net says ----
-    let thrust = 2.0 / (1.0 + exp(-o[19]));
-    // crowding pushes back the harder the denser it gets, which is what gives a body its size
-    let px = 1.0 / GF;
-    let slopeP = vec2f(
-      textureSampleLevel(f3, samp, uv + vec2f(px, 0.0), 0.0).w - textureSampleLevel(f3, samp, uv - vec2f(px, 0.0), 0.0).w,
-      textureSampleLevel(f3, samp, uv + vec2f(0.0, px), 0.0).w - textureSampleLevel(f3, samp, uv - vec2f(0.0, px), 0.0).w);
-    let push = clamp(slopeP * (-0.5 * u.crowd * c[3].w), vec2f(-2.0), vec2f(2.0));
-    p.vel = p.vel * u.friction + (force * thrust + push) * u.forceGain + (vec2f(rs(&rng), rs(&rng)) - 0.5) * u.noise;
-    let sp = length(p.vel);
-    if (sp > u.maxSpeed) { p.vel *= u.maxSpeed / sp; }
-    if (sp > 0.02) { p.heading = atan2(p.vel.y, p.vel.x); }
-    var q = p.pos + p.vel;
+    // ---- move: always forward, steering for whichever feeler likes what it finds; the net sets pace and
+    // agility, and how much the nearest stranger and the drag of its bonds count in the choice ----
+    let pace = u.speed * 2.0 / (1.0 + exp(-o[19]));
+    let agile = u.turn * 2.0 / (1.0 + exp(-o[21]));
+    let guide = (nhat * (close * tanh(o[25])) + drag / max(length(drag), 1.0) * tanh(o[26])) * u.heed;
+    likeL += dot(fwd * cf - side * sf, guide);
+    likeC += dot(fwd, guide);
+    likeR += dot(fwd * cf + side * sf, guide);
+    var steer = 0.0;
+    if (likeC < likeL && likeC < likeR) {
+      steer = sign(rs(&rng) - 0.5); // worst straight ahead: pick a side
+    } else if (likeL > likeC || likeR > likeC) {
+      steer = sign(likeR - likeL);
+    }
+    p.heading += steer * agile + (rs(&rng) - 0.5) * u.noise;
+    p.vel = vec2f(cos(p.heading), sin(p.heading)) * pace;
+    // on top of its own way it is shoved by those too close and dragged by its bonds
+    var shove = push * u.firm + drag * u.spring;
+    shove /= max(length(shove), 1.0);
+    var q = p.pos + p.vel + shove;
     q = min(q - floor(q / GF) * GF, vec2f(GF - 0.001));
     let nc = wrapCell(vec2i(floor(q)));
     var at = ci;
     if (textureLoad(walls, nc, 0).r > 0.5) {
-      p.vel = -0.5 * p.vel;
+      p.heading += 3.1415927;
     } else {
       p.pos = q;
       at = u32(nc.y) * G + u32(nc.x);
     }
-    atomicAdd(&occCur[at], 1u);
+    // sign in to the cell, so the neighbours find this one next step
+    let seat = atomicAdd(&occCur[at], 1u);
+    if (seat < KT) { tabCur[at * KT + seat] = i; }
+    snapCur[i] = vec4f(p.pos, p.energy, p.hue);
     // tell the cell there is a parent here for whoever dies nearby
-    if (p.flags == 3u) { atomicStore(&ready[at], i + 1u); }
+    if ((p.flags & 2u) != 0u) { atomicStore(&ready[at], i + 1u); }
     // leave presence, splatted bilinearly so a particle does not pull itself around
     let sp0 = p.pos - 0.5;
     let fl = floor(sp0);
@@ -233,6 +368,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     atomicAdd(&stats[5], u32(p.age) >> 7u);
     atomicAdd(&stats[6], wrote);
     atomicAdd(&stats[9], u32(length(p.vel) * 64.0));
+    atomicAdd(&stats[10], links);
+    atomicAdd(&stats[11], bit);
+    atomicAdd(&stats[12], gave);
   }
 
   let base = ci * 16u;

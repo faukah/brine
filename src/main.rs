@@ -1,10 +1,12 @@
 //! brine: particles that each carry their own mutating neural net, living
 //! on a shared field tensor.
 //!
-//! Particles never touch each other. They read the field, absorb from it and
-//! write to it. Each has a chemistry (what absorbing every channel does to
-//! it: feed or poison, push or pull) and a small network that decides when
-//! to split and what to write. Children inherit both, mutated.
+//! They read the field, absorb from it and write to it. Each has a chemistry
+//! (what each food channel is worth to it, which channels it steers towards,
+//! which signals it calls on) and a small recurrent net that sets its pace
+//! and agility, when it splits, what it writes where, whom it holds on to,
+//! feeds or bites. Children inherit both, mutated, are born holding on to
+//! their parent and take the place of whoever died nearby.
 
 mod app;
 mod headless;
@@ -25,12 +27,12 @@ use crate::{sim::Sim, walls::Layout};
 #[derive(Parse)]
 #[pound(name = "brine")]
 pub struct Args {
-  /// Particle slots. Each takes 1.3 KiB of GPU memory for its network.
+  /// Particle slots. Each takes 1.5 KiB of GPU memory for its network.
   #[pound(short, long, default = "1048576")]
   n: u32,
 
   /// Cells per side of the field.
-  #[pound(long, default = "1024")]
+  #[pound(long, default = "2048")]
   grid: u32,
 
   /// World seed.
@@ -57,6 +59,10 @@ pub struct Args {
   /// and quit.
   #[pound(long)]
   frames: Option<u64>,
+
+  /// Draw ink on paper instead of lit balls in the dark.
+  #[pound(long)]
+  paper: bool,
 
   /// Side of headless frames in pixels.
   #[pound(long, default = "1024")]
@@ -87,6 +93,7 @@ impl Args {
         .with_context(|| format!("unknown layout {name:?}"))?;
       sim.walls.layout(layout, self.seed);
     }
+    sim.view.paper = self.paper;
     for pair in &self.set {
       let (name, value) = pair
         .split_once('=')
