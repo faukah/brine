@@ -758,9 +758,11 @@ impl Sim {
       include_str!("shaders/common.wgsl")
     );
     // wgpu counts the turns of every shader loop, to break out of one that
-    // would never end. The counting alone takes a third of a step.
+    // would never end, and guards every integer division. The counting alone
+    // took a third of a step, the guards a twentieth of what was left.
     let checks = wgpu::ShaderRuntimeChecks {
       force_loop_bounding: false,
+      int_div_checks: false,
       ..wgpu::ShaderRuntimeChecks::checked()
     };
     let module = |label: &str, body: &str| {
@@ -770,7 +772,9 @@ impl Sim {
       };
       // SAFETY: every loop in the shaders is a `for` over a counter that only
       // goes up, to a bound that does not change while it runs, so none runs
-      // forever. Accesses stay bounds-checked.
+      // forever. Every integer divisor is a positive constant, a size of the
+      // world, or `max(.., 1)`, so none is zero and none is -1. Accesses stay
+      // bounds-checked.
       unsafe { device.create_shader_module_trusted(descriptor, checks) }
     };
     let mod_particles =
