@@ -76,6 +76,17 @@ impl Walls {
     core::mem::take(&mut self.dirty).then_some(self.data.as_slice())
   }
 
+  /// The bitmap, a byte a cell.
+  pub fn bytes(&self) -> &[u8] {
+    &self.data
+  }
+
+  /// The bitmap, to be overwritten.
+  pub fn bytes_mut(&mut self) -> &mut [u8] {
+    self.dirty = true;
+    &mut self.data
+  }
+
   pub fn clear(&mut self) {
     self.data.fill(0);
     self.dirty = true;

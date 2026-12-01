@@ -10,8 +10,8 @@
 //! 3. `field.wgsl`: the field takes the deltas, diffuses, decays and gets its
 //!    light.
 //!
-//! The field is 16 channels in four `rgba32float` textures, ping-ponged
-//! between two sets; `parity` says which set is current.
+//! The field is one `rgba32float` array texture, four channels to a layer,
+//! ping-ponged with a second one; `parity` says which is current.
 //!
 //! Particles never read each other's live state. They find each other
 //! through a per-cell table of who was there when the last step ended, read
@@ -35,39 +35,108 @@ use crate::{
   walls::Walls,
 };
 
-/// `u32` words of network weights per particle, four int8 weights each.
-const WORDS: u64 = 395;
-/// Size of the shader's `P` (particle state) and `Gn` (chemistry) structs.
+mod snapshot;
+
+pub use snapshot::shape_of;
+
+/// Size of the shader's `P` (particle state) struct.
 const P_BYTES: u64 = 64;
-const GN_BYTES: u64 = 160;
-/// Recurrent state per particle: five `vec4f`.
-const MIND_BYTES: u64 = 80;
 /// Position, energy and hue of a particle as the last step left it.
 const SNAP_BYTES: u64 = 16;
 /// Tug, energy and tug count sent to a particle by others.
 const MAIL_BYTES: u64 = 16;
 /// Particles a cell lists for its neighbours to find.
 const TABLE_SLOTS: u64 = 4;
-const CHANNELS: u64 = 16;
-const K_SUN: usize = 24;
-/// Channels the suns feed; the rest only life fills.
-const SUN_CH: usize = 6;
+/// Most channels a field can have; the uniform block has room for these.
+const MAX_CHANNELS: usize = 32;
+/// Most suns there can be; the `suns` tunable says how many shine.
+const K_SUN: usize = 256;
 const STATS_BYTES: u64 = 64;
+/// Depth buffer the world is drawn with: how far a pixel is from the centre
+/// of the particle drawn there.
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// Largest network a particle can evolve, in weights.
-pub const MAX_WEIGHTS: u32 = 1580;
-
-/// Bytes of GPU memory the network weights of `n` particles take.
-pub const fn weight_bytes(n: u32) -> u64 {
-  n as u64 * WORDS * 4
+/// How large a simulation is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+  /// Particle slots.
+  pub n:        u32,
+  /// Cells per side of the field.
+  pub grid:     u32,
+  /// Widest recurrent state a particle's net may evolve.
+  pub brain:    u32,
+  /// Channels of the field. In order: food that gets light, food only life
+  /// fills, signals nobody can eat, and presence.
+  pub channels: u32,
 }
 
-/// The device this simulation needs from `adapter` for `n` particles.
+impl Shape {
+  fn check(self) -> Result<()> {
+    ensure!(self.n >= 64, "need at least 64 particles");
+    ensure!(
+      (8..=128).contains(&self.brain) && self.brain.is_multiple_of(4),
+      "brain must be a multiple of 4 in 8..=128"
+    );
+    ensure!(
+      (64..=4096).contains(&self.grid) && self.grid.is_multiple_of(32),
+      "grid must be a multiple of 32 in 64..=4096"
+    );
+    ensure!(
+      matches!(self.channels, 16 | 24 | 32),
+      "channels must be 16, 24 or 32"
+    );
+    Ok(())
+  }
+
+  /// Signal channels; `SIG` in the shaders.
+  const fn signals(self) -> u32 {
+    self.channels / 4 + 1
+  }
+
+  /// Food channels; `FOOD` in the shaders.
+  const fn food(self) -> u32 {
+    self.channels - self.signals() - 1
+  }
+
+  /// Food channels that get light; `LIT` in the shaders.
+  const fn lit(self) -> u32 {
+    3 * self.channels / 8
+  }
+
+  /// Layers of the field texture, four channels each.
+  const fn layers(self) -> u32 {
+    self.channels / 4
+  }
+
+  /// Size of the shader's `Gn` (chemistry) struct: a worth and a pull per
+  /// channel and a volume per signal, in whole `vec4f`s, and one more for
+  /// where its signals land.
+  const fn genome_bytes(self) -> u64 {
+    (2 * self.layers() + self.signals().div_ceil(4) + 1) as u64 * 16
+  }
+
+  /// Largest network a particle can evolve, in int8 weights: every state
+  /// unit reads every input and every state unit, every output reads every
+  /// state unit. The net takes in every channel and sixteen other things,
+  /// and puts out eleven things besides one per channel but presence.
+  pub const fn max_weights(self) -> u64 {
+    let h = self.brain as u64;
+    let channels = self.channels as u64;
+    h * (channels + 16 + h + channels + 11)
+  }
+
+  /// Bytes of GPU memory the network weights of all particles take.
+  pub const fn weight_bytes(self) -> u64 {
+    self.n as u64 * self.max_weights()
+  }
+}
+
+/// The device a simulation of this shape needs from `adapter`.
 pub fn device_descriptor(
   adapter: &wgpu::Adapter,
-  n: u32,
+  shape: Shape,
 ) -> wgpu::DeviceDescriptor<'static> {
-  let need = weight_bytes(n);
+  let need = shape.weight_bytes();
   // Smooth gradient sensing wants linear filtering of the float field.
   let features = adapter.features() & wgpu::Features::FLOAT32_FILTERABLE;
   wgpu::DeviceDescriptor {
@@ -86,16 +155,17 @@ pub fn device_descriptor(
 }
 
 /// Fails early, with a readable reason, if `adapter` cannot hold the weights.
-pub fn check_adapter(adapter: &wgpu::Adapter, n: u32) -> Result<()> {
+pub fn check_adapter(adapter: &wgpu::Adapter, shape: Shape) -> Result<()> {
   let limits = adapter.limits();
   let have = limits
     .max_storage_buffer_binding_size
     .min(limits.max_buffer_size);
-  let need = weight_bytes(n);
+  let need = shape.weight_bytes();
   ensure!(
     have >= need,
-    "{n} particles need a {} MiB weight buffer, this GPU allows {} MiB; lower \
-     --n",
+    "{} particles need a {} MiB weight buffer, this GPU allows {} MiB; lower \
+     --n, --brain or --channels",
+    shape.n,
     need >> 20,
     have >> 20
   );
@@ -111,8 +181,8 @@ struct Uniforms {
   pad:    u32,
   params: Params,
   tail:   [f32; params::TAIL],
-  decay:  [f32; 16],
-  diff:   [f32; 16],
+  decay:  [f32; MAX_CHANNELS],
+  diff:   [f32; MAX_CHANNELS],
 }
 
 #[repr(C)]
@@ -134,7 +204,8 @@ struct ViewGpu {
   radius_px:  f32,
   field_gain: f32,
   paper:      f32,
-  pad:        [f32; 3],
+  motion:     f32,
+  pad:        [f32; 2],
 }
 
 /// A drifting gaussian energy source.
@@ -162,10 +233,39 @@ pub struct Stats {
   pub splitters: f32,
   pub spawns:    f32,
   pub speed:     f32,
+  /// Share that move less than a twentieth of a cell a step.
+  pub still:     f32,
   /// Others each particle holds on to.
   pub bonds:     f32,
   pub biters:    f32,
   pub givers:    f32,
+  /// How far its pull towards food follows what feeds it, -1 to 1.
+  pub drawn:     f32,
+}
+
+impl Stats {
+  /// The numbers on one line.
+  pub fn line(&self) -> String {
+    format!(
+      "pop {:>7.0}  births {:>6.1}  deaths {:>6.1}  E {:.2}  weights {:>4.0}  \
+       age {:>5.0}  split {:>2.0}%  write {:>2.0}%  speed {:.3}  still \
+       {:>2.0}%  bonds {:.2}  bite {:>2.0}%  give {:>2.0}%  drawn {:+.2}",
+      self.pop,
+      self.births,
+      self.deaths,
+      self.energy,
+      self.weights,
+      self.age,
+      self.splitters * 100.0,
+      self.writers * 100.0,
+      self.speed,
+      self.still * 100.0,
+      self.bonds,
+      self.biters * 100.0,
+      self.givers * 100.0,
+      self.drawn,
+    )
+  }
 }
 
 /// Camera and look.
@@ -178,6 +278,9 @@ pub struct View {
   pub radius:     f32,
   /// Ink on paper instead of lit balls in the dark.
   pub paper:      bool,
+  /// Colour particles by which way and how fast they move instead of by
+  /// what they are.
+  pub motion:     bool,
 }
 
 /// What a binding slot holds; its binding number is its position.
@@ -188,6 +291,8 @@ enum Slot {
   ReadOnly,
   /// A float texture and whether it may be linearly filtered.
   Texture(bool),
+  /// The field, to read, and whether it may be linearly filtered.
+  Field(bool),
   /// A sampler and whether it filters.
   Sampler(bool),
   FieldOut,
@@ -224,6 +329,13 @@ fn layout(
             multisampled:   false,
           }
         },
+        Slot::Field(filterable) => {
+          wgpu::BindingType::Texture {
+            sample_type:    wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled:   false,
+          }
+        },
         Slot::Sampler(true) => {
           wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
         },
@@ -234,7 +346,7 @@ fn layout(
           wgpu::BindingType::StorageTexture {
             access:         wgpu::StorageTextureAccess::WriteOnly,
             format:         wgpu::TextureFormat::Rgba32Float,
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
           }
         },
       };
@@ -291,32 +403,90 @@ fn compute_pipeline(
   })
 }
 
-/// How far each of the five signal channels carries, in cells.
+/// How far each of the five signal channels of a 16-channel field carries,
+/// in cells.
 const REACH: [f32; 5] = [2.0, 4.5, 10.0, 22.0, 48.0];
 
-/// Per-channel field physics: how much of a cell survives a step and how
-/// much of it spreads to its neighbours. Lit food is a slow resource,
-/// excreted food runs from lasting to fleeting, signals differ in reach and
-/// presence is gone in a moment.
-fn channel_physics() -> ([f32; 16], [f32; 16]) {
-  let mut decay = [0.9993_f32; 16];
-  let mut diff = [0.12_f32; 16];
-  let excreted = [(0.9995, 0.2), (0.998, 0.15), (0.99, 0.1), (0.96, 0.05)];
-  for (c, (keep, spread)) in (SUN_CH..).zip(excreted) {
-    decay[c] = keep;
-    diff[c] = spread;
-  }
-  for (c, reach) in (SUN_CH + excreted.len()..).zip(REACH) {
-    // A steady source spreads over about sqrt(diff / (1 - decay)) cells.
-    diff[c] = 0.22;
-    decay[c] = 1.0 - 0.22 / (reach * reach);
-  }
-  decay[15] = 0.5;
-  diff[15] = 0.2;
-  (decay, diff)
+/// How the channels of a field behave.
+struct Physics {
+  /// Share of a cell that survives a step.
+  decay: [f32; MAX_CHANNELS],
+  /// Share of a cell that spreads to its neighbours in a step.
+  diff:  [f32; MAX_CHANNELS],
+  /// How many times the `leak` parameter a food channel loses at least;
+  /// zero for the rest.
+  leak:  [f32; MAX_CHANNELS],
 }
 
-fn make_suns(seed: u32, g: u32) -> [Sun; K_SUN] {
+impl Physics {
+  /// A 16-channel field has the channels the older worlds were tuned on. Any
+  /// other gives every channel a decay and a spread of its own, drawn from
+  /// the seed.
+  fn new(shape: Shape, seed: u32) -> Self {
+    let mut physics = if shape.channels == 16 {
+      Self::classic()
+    } else {
+      Self::random(shape, seed)
+    };
+    // Presence is gone in a moment.
+    let presence = shape.channels as usize - 1;
+    physics.decay[presence] = 0.5;
+    physics.diff[presence] = 0.2;
+    physics
+  }
+
+  /// Lit food is a slow resource, excreted food runs from lasting to
+  /// fleeting and the signals differ in reach.
+  fn classic() -> Self {
+    let mut decay = [0.9993_f32; MAX_CHANNELS];
+    let mut diff = [0.12_f32; MAX_CHANNELS];
+    let mut leak = [0.0_f32; MAX_CHANNELS];
+    let excreted = [(0.9995, 0.2), (0.998, 0.15), (0.99, 0.1), (0.96, 0.05)];
+    for (c, (keep, spread)) in (6..).zip(excreted) {
+      decay[c] = keep;
+      diff[c] = spread;
+    }
+    for (c, reach) in (10..).zip(REACH) {
+      diff[c] = 0.22;
+      decay[c] = signal_decay(reach);
+    }
+    leak[..10].fill(1.0);
+    Self { decay, diff, leak }
+  }
+
+  /// Food channels lose between a third of the `leak` parameter and three
+  /// times it, and spread slowly or fast. Signal channels carry from 2 to 48
+  /// cells, one in each stretch of that range.
+  fn random(shape: Shape, seed: u32) -> Self {
+    let mut rng = Rng::new(seed.wrapping_mul(0x9E37_79B9) ^ 0x00C4_A77E);
+    let mut decay = [1.0_f32; MAX_CHANNELS];
+    let mut diff = [0.0_f32; MAX_CHANNELS];
+    let mut leak = [0.0_f32; MAX_CHANNELS];
+    let food = shape.food() as usize;
+    for c in 0..food {
+      leak[c] = 3.0_f64.powf(2.0_f64.mul_add(rng.next(), -1.0)) as f32;
+      diff[c] = 0.2_f64.mul_add(rng.next(), 0.02) as f32;
+    }
+    let signals = f64::from(shape.signals());
+    for q in 0..shape.signals() {
+      let along = (f64::from(q) + rng.next()) / signals;
+      diff[food + q as usize] = 0.22;
+      decay[food + q as usize] =
+        signal_decay((2.0 * 24.0_f64.powf(along)) as f32);
+    }
+    Self { decay, diff, leak }
+  }
+}
+
+/// Decay that lets a signal spreading at 0.22 a step carry `reach` cells: a
+/// steady source spreads over about `sqrt(diff / (1 - decay))` cells.
+fn signal_decay(reach: f32) -> f32 {
+  1.0 - 0.22 / (reach * reach)
+}
+
+/// Suns for a field `g` cells wide, shining on the first `lit` channels in
+/// turn.
+fn make_suns(seed: u32, g: u32, lit: u32) -> [Sun; K_SUN] {
   let mut rng = Rng::new(seed.wrapping_mul(2_654_435_761));
   let g = f64::from(g);
   let tau = core::f64::consts::TAU;
@@ -333,7 +503,7 @@ fn make_suns(seed: u32, g: u32) -> [Sun; K_SUN] {
       phase,
       sigma: 0.02_f64.mul_add(rng.next(), 0.011) * g,
       power: 0.8_f64.mul_add(rng.next(), 0.6),
-      ch: (k % SUN_CH) as u32,
+      ch: k as u32 % lit,
     }
   })
 }
@@ -342,21 +512,23 @@ pub struct Sim {
   device: wgpu::Device,
   queue:  wgpu::Queue,
 
-  n:          u32,
-  g:          u32,
+  shape:      Shape,
   seed:       u32,
   step_count: u32,
   parity:     usize,
   filterable: bool,
 
-  pub params: Params,
-  pub view:   View,
-  pub walls:  Walls,
+  pub params:   Params,
+  /// What the parameters go back to when asked.
+  pub defaults: Params,
+  pub view:     View,
+  pub walls:    Walls,
 
-  suns:    [Sun; K_SUN],
-  sun_pos: [[f32; 2]; K_SUN],
-  decay:   [f32; 16],
-  diff:    [f32; 16],
+  suns:      [Sun; K_SUN],
+  sun_pos:   [[f32; 2]; K_SUN],
+  /// Steps the suns have wandered, at `drift` a step.
+  sun_clock: f64,
+  physics:   Physics,
 
   uniform_buf: wgpu::Buffer,
   sun_buf:     wgpu::Buffer,
@@ -369,6 +541,15 @@ pub struct Sim {
   occ:         [wgpu::Buffer; 2],
   mail_buf:    wgpu::Buffer,
   walls_tex:   wgpu::Texture,
+  // The rest of what a step reads, kept at hand for saving and loading.
+  state:       wgpu::Buffer,
+  genome:      wgpu::Buffer,
+  weights:     wgpu::Buffer,
+  mind:        wgpu::Buffer,
+  claim:       wgpu::Buffer,
+  table:       [wgpu::Buffer; 2],
+  snap:        [wgpu::Buffer; 2],
+  field_tex:   [wgpu::Texture; 2],
 
   pipe_particles:  wgpu::ComputePipeline,
   pipe_birth:      wgpu::ComputePipeline,
@@ -383,6 +564,8 @@ pub struct Sim {
   bg_field:     [wgpu::BindGroup; 2],
   bg_view:      [wgpu::BindGroup; 2],
   bg_points:    wgpu::BindGroup,
+  /// Depth buffer for [`Self::render`] and the size it was made for.
+  depth:        Option<(u32, u32, wgpu::TextureView)>,
 
   stats:         Stats,
   stats_step:    u32,
@@ -397,16 +580,17 @@ impl Sim {
   pub fn new(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    n: u32,
-    g: u32,
+    shape: Shape,
     seed: u32,
     format: wgpu::TextureFormat,
   ) -> Result<Self> {
-    ensure!(n >= 64, "need at least 64 particles");
-    ensure!(
-      (64..=4096).contains(&g) && g.is_multiple_of(32),
-      "grid must be a multiple of 32 in 64..=4096"
-    );
+    shape.check()?;
+    let Shape {
+      n,
+      grid: g,
+      brain,
+      channels,
+    } = shape;
     let filterable = device
       .features()
       .contains(wgpu::Features::FLOAT32_FILTERABLE);
@@ -424,21 +608,22 @@ impl Sim {
     let storage = wgpu::BufferUsages::STORAGE;
     let copy_dst = wgpu::BufferUsages::COPY_DST;
     let uniform = wgpu::BufferUsages::UNIFORM | copy_dst;
-    let state = buffer("state", u64::from(n) * P_BYTES, storage);
-    let genome = buffer("genome", u64::from(n) * GN_BYTES, storage);
-    let weights = buffer("weights", weight_bytes(n), storage);
-    let mind = buffer("mind", u64::from(n) * MIND_BYTES, storage);
-    let claim = buffer("claim", u64::from(n) * 4, storage);
-    let delta_buf = buffer("delta", cells * CHANNELS * 4, storage | copy_dst);
+    // What a saved world holds can be copied out of the GPU and back in.
+    let kept = storage | wgpu::BufferUsages::COPY_SRC | copy_dst;
+    let state = buffer("state", u64::from(n) * P_BYTES, kept);
+    let genome = buffer("genome", u64::from(n) * shape.genome_bytes(), kept);
+    let weights = buffer("weights", shape.weight_bytes(), kept);
+    // Recurrent state: one f32 per unit.
+    let mind = buffer("mind", u64::from(n) * u64::from(brain) * 4, kept);
+    let claim = buffer("claim", u64::from(n) * 4, kept);
+    let delta_buf =
+      buffer("delta", cells * u64::from(channels) * 4, storage | copy_dst);
     let ready_buf = buffer("ready", cells * 4, storage | copy_dst);
-    let occ =
-      [0, 1].map(|_| buffer("occupancy", cells * 4, storage | copy_dst));
-    let table =
-      [0, 1].map(|_| buffer("table", cells * TABLE_SLOTS * 4, storage));
+    let occ = [0, 1].map(|_| buffer("occupancy", cells * 4, kept));
+    let table = [0, 1].map(|_| buffer("table", cells * TABLE_SLOTS * 4, kept));
     let snap =
-      [0, 1].map(|_| buffer("snapshot", u64::from(n) * SNAP_BYTES, storage));
-    let mail_buf =
-      buffer("mail", u64::from(n) * MAIL_BYTES, storage | copy_dst);
+      [0, 1].map(|_| buffer("snapshot", u64::from(n) * SNAP_BYTES, kept));
+    let mail_buf = buffer("mail", u64::from(n) * MAIL_BYTES, kept);
     let stats_buf = buffer(
       "stats",
       STATS_BYTES,
@@ -453,15 +638,14 @@ impl Sim {
     let sun_buf = buffer("suns", (K_SUN * size_of::<SunGpu>()) as u64, uniform);
     let view_buf = buffer("view", size_of::<ViewGpu>() as u64, uniform);
 
-    let extent = wgpu::Extent3d {
-      width:                 g,
-      height:                g,
-      depth_or_array_layers: 1,
-    };
-    let texture = |label: &str, format, usage| {
+    let texture = |label: &str, layers, format, usage| {
       device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: extent,
+        size: wgpu::Extent3d {
+          width:                 g,
+          height:                g,
+          depth_or_array_layers: layers,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -470,19 +654,26 @@ impl Sim {
         view_formats: &[],
       })
     };
-    let field: [[wgpu::TextureView; 4]; 2] = array::from_fn(|_| {
-      array::from_fn(|_| {
-        texture(
-          "field",
-          wgpu::TextureFormat::Rgba32Float,
-          wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::STORAGE_BINDING,
-        )
-        .create_view(&wgpu::TextureViewDescriptor::default())
+    let field_tex: [wgpu::Texture; 2] = array::from_fn(|_| {
+      texture(
+        "field",
+        shape.layers(),
+        wgpu::TextureFormat::Rgba32Float,
+        wgpu::TextureUsages::TEXTURE_BINDING
+          | wgpu::TextureUsages::STORAGE_BINDING
+          | wgpu::TextureUsages::COPY_SRC
+          | wgpu::TextureUsages::COPY_DST,
+      )
+    });
+    let field: [wgpu::TextureView; 2] = array::from_fn(|p| {
+      field_tex[p].create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
       })
     });
     let walls_tex = texture(
       "walls",
+      1,
       wgpu::TextureFormat::R8Unorm,
       wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
@@ -504,7 +695,10 @@ impl Sim {
 
     let common = format!(
       "const N: u32 = {n}u;\nconst G: u32 = {g}u;\nconst GI: i32 = \
-       {g};\nconst GF: f32 = {g}.0;\n{}",
+       {g};\nconst GF: f32 = {g}.0;\nconst HM: u32 = {brain}u;\nconst HV4: \
+       u32 = {}u;\nconst F: u32 = {channels}u;\nconst L: u32 = {}u;\n{}",
+      brain / 4,
+      shape.layers(),
       include_str!("shaders/common.wgsl")
     );
     let module = |label: &str, body: &str| {
@@ -520,7 +714,6 @@ impl Sim {
     let mod_render = module("render", include_str!("shaders/render.wgsl"));
 
     let compute = wgpu::ShaderStages::COMPUTE;
-    let field_in = Slot::Texture(filterable);
     let lay_particles = layout(device, "particles", compute, &[
       Slot::Uniform,
       Slot::Storage,
@@ -531,10 +724,7 @@ impl Sim {
       Slot::ReadOnly,
       Slot::Storage,
       Slot::Storage,
-      field_in,
-      field_in,
-      field_in,
-      field_in,
+      Slot::Field(filterable),
       Slot::Sampler(filterable),
       Slot::Texture(true),
       Slot::Storage,
@@ -564,23 +754,14 @@ impl Sim {
       Slot::Uniform,
       Slot::Storage,
       Slot::Uniform,
-      Slot::Texture(false),
-      Slot::Texture(false),
-      Slot::Texture(false),
-      Slot::Texture(false),
-      Slot::FieldOut,
-      Slot::FieldOut,
-      Slot::FieldOut,
+      Slot::Field(false),
       Slot::FieldOut,
       Slot::Texture(true),
     ]);
     let lay_view =
       layout(device, "view", wgpu::ShaderStages::VERTEX_FRAGMENT, &[
         Slot::Uniform,
-        Slot::Texture(false),
-        Slot::Texture(false),
-        Slot::Texture(false),
-        Slot::Texture(false),
+        Slot::Field(false),
         Slot::Texture(true),
       ]);
     let lay_points = layout(device, "points", wgpu::ShaderStages::VERTEX, &[
@@ -608,34 +789,48 @@ impl Sim {
         bind_group_layouts: &[Some(&lay_view), Some(&lay_points)],
         immediate_size:     0,
       });
-    let render_pipeline = |label: &str, vertex: &str, fragment: &str, blend| {
-      device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label:          Some(label),
-        layout:         Some(&render_layout),
-        vertex:         wgpu::VertexState {
-          module:              &mod_render,
-          entry_point:         Some(vertex),
-          compilation_options: wgpu::PipelineCompilationOptions::default(),
-          buffers:             &[],
-        },
-        primitive:      wgpu::PrimitiveState::default(),
-        depth_stencil:  None,
-        multisample:    wgpu::MultisampleState::default(),
-        fragment:       Some(wgpu::FragmentState {
-          module:              &mod_render,
-          entry_point:         Some(fragment),
-          compilation_options: wgpu::PipelineCompilationOptions::default(),
-          targets:             &[Some(wgpu::ColorTargetState {
-            format,
-            blend,
-            write_mask: wgpu::ColorWrites::ALL,
-          })],
-        }),
-        multiview_mask: None,
-        cache:          None,
-      })
-    };
-    let pipe_background = render_pipeline("background", "bgVS", "bgFS", None);
+    // Particles write how far each pixel is from their centre as its depth,
+    // so where several overlap the nearest wins; the background ignores it.
+    let render_pipeline =
+      |label: &str, vertex: &str, fragment: &str, blend, nearest: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+          label:          Some(label),
+          layout:         Some(&render_layout),
+          vertex:         wgpu::VertexState {
+            module:              &mod_render,
+            entry_point:         Some(vertex),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers:             &[],
+          },
+          primitive:      wgpu::PrimitiveState::default(),
+          depth_stencil:  Some(wgpu::DepthStencilState {
+            format:              DEPTH,
+            depth_write_enabled: Some(nearest),
+            depth_compare:       Some(if nearest {
+              wgpu::CompareFunction::LessEqual
+            } else {
+              wgpu::CompareFunction::Always
+            }),
+            stencil:             wgpu::StencilState::default(),
+            bias:                wgpu::DepthBiasState::default(),
+          }),
+          multisample:    wgpu::MultisampleState::default(),
+          fragment:       Some(wgpu::FragmentState {
+            module:              &mod_render,
+            entry_point:         Some(fragment),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets:             &[Some(wgpu::ColorTargetState {
+              format,
+              blend,
+              write_mask: wgpu::ColorWrites::ALL,
+            })],
+          }),
+          multiview_mask: None,
+          cache:          None,
+        })
+      };
+    let pipe_background =
+      render_pipeline("background", "bgVS", "bgFS", None, false);
     let pipe_points = render_pipeline(
       "points",
       "ptVS",
@@ -652,13 +847,13 @@ impl Sim {
           operation:  wgpu::BlendOperation::Add,
         },
       }),
+      true,
     );
 
     // Parity p: field[p] is current and field[1 - p] is next; occ[p], table[p]
     // and snap[p] are what the previous step left and their other halves
     // what this one fills in.
-    let views =
-      |p: usize| field[p].iter().map(wgpu::BindingResource::TextureView);
+    let field_res = |p: usize| wgpu::BindingResource::TextureView(&field[p]);
     let walls_res = || wgpu::BindingResource::TextureView(&walls_view);
     let bg_particles = [0_usize, 1].map(|p| {
       let mut r = vec![
@@ -672,7 +867,7 @@ impl Sim {
         occ[1 - p].as_entire_binding(),
         stats_buf.as_entire_binding(),
       ];
-      r.extend(views(p));
+      r.push(field_res(p));
       r.push(wgpu::BindingResource::Sampler(&sampler));
       r.push(walls_res());
       r.push(mind.as_entire_binding());
@@ -702,21 +897,21 @@ impl Sim {
       ])
     });
     let bg_field = [0_usize, 1].map(|p| {
-      let mut r = vec![
+      bind(device, "field", &lay_field, vec![
         uniform_buf.as_entire_binding(),
         delta_buf.as_entire_binding(),
         sun_buf.as_entire_binding(),
-      ];
-      r.extend(views(p));
-      r.extend(views(1 - p));
-      r.push(walls_res());
-      bind(device, "field", &lay_field, r)
+        field_res(p),
+        field_res(1 - p),
+        walls_res(),
+      ])
     });
     let bg_view = [0_usize, 1].map(|p| {
-      let mut r = vec![view_buf.as_entire_binding()];
-      r.extend(views(p));
-      r.push(walls_res());
-      bind(device, "view", &lay_view, r)
+      bind(device, "view", &lay_view, vec![
+        view_buf.as_entire_binding(),
+        field_res(p),
+        walls_res(),
+      ])
     });
     let bg_points = bind(device, "points", &lay_points, vec![
       state.as_entire_binding(),
@@ -727,30 +922,31 @@ impl Sim {
       bail!("GPU setup failed: {error}");
     }
 
-    let (decay, diff) = channel_physics();
     let half = g as f32 / 2.0;
     let mut sim = Self {
       device: device.clone(),
       queue: queue.clone(),
-      n,
-      g,
+      shape,
       seed,
       step_count: 0,
       parity: 0,
       filterable,
       params: Params::default(),
+      defaults: Params::default(),
       view: View {
         centre:     [half, half],
         zoom:       1.0,
         field_gain: 0.06,
-        radius:     0.5,
+        // small enough that a crowded world still shows gaps
+        radius:     (0.5 * g as f32 / (shape.n as f32).sqrt()).clamp(0.2, 0.5),
         paper:      false,
+        motion:     false,
       },
       walls: Walls::new(g),
-      suns: make_suns(seed, g),
+      suns: make_suns(seed, g, shape.lit()),
       sun_pos: [[0.0; 2]; K_SUN],
-      decay,
-      diff,
+      sun_clock: 0.0,
+      physics: Physics::new(shape, seed),
       uniform_buf,
       sun_buf,
       view_buf,
@@ -761,12 +957,21 @@ impl Sim {
       occ,
       mail_buf,
       walls_tex,
+      state,
+      genome,
+      weights,
+      mind,
+      claim,
+      table,
+      snap,
+      field_tex,
       pipe_particles,
       pipe_birth,
       pipe_init,
       pipe_field,
       pipe_background,
       pipe_points,
+      depth: None,
       bg_particles,
       bg_birth,
       bg_field,
@@ -783,12 +988,16 @@ impl Sim {
     Ok(sim)
   }
 
+  pub const fn shape(&self) -> Shape {
+    self.shape
+  }
+
   pub const fn n(&self) -> u32 {
-    self.n
+    self.shape.n
   }
 
   pub const fn g(&self) -> u32 {
-    self.g
+    self.shape.grid
   }
 
   pub const fn seed(&self) -> u32 {
@@ -813,6 +1022,15 @@ impl Sim {
     self.sun_pos[k % K_SUN]
   }
 
+  /// The channels' decay, with every food channel losing at least its share
+  /// of the `leak` parameter per step.
+  fn leaky_decay(&self) -> [f32; MAX_CHANNELS] {
+    let leak = self.params.leak();
+    array::from_fn(|c| {
+      self.physics.decay[c].min(leak.mul_add(-self.physics.leak[c], 1.0))
+    })
+  }
+
   fn write_uniforms(&mut self) {
     let uniforms = Uniforms {
       step:   self.step_count,
@@ -821,8 +1039,8 @@ impl Sim {
       pad:    0,
       params: self.params,
       tail:   [0.0; params::TAIL],
-      decay:  self.decay,
-      diff:   self.diff,
+      decay:  self.leaky_decay(),
+      diff:   self.physics.diff,
     };
     self.queue.write_buffer(
       &self.uniform_buf,
@@ -830,9 +1048,10 @@ impl Sim {
       bytemuck::bytes_of(&uniforms),
     );
 
-    let side = f64::from(self.g);
-    let time = f64::from(self.step_count);
+    let side = f64::from(self.shape.grid);
+    let time = self.sun_clock;
     let strength = self.params.sun();
+    let glow = f64::from(self.params.glow());
     let suns: [SunGpu; K_SUN] = array::from_fn(|k| {
       let sun = &self.suns[k];
       let x = sun.swing[0]
@@ -841,7 +1060,7 @@ impl Sim {
         .mul_add(sun.rate[1].mul_add(time, sun.phase[1]).cos(), sun.centre[1]);
       SunGpu {
         pos:   [x.rem_euclid(side) as f32, y.rem_euclid(side) as f32],
-        inv:   (1.0 / (2.0 * sun.sigma * sun.sigma)) as f32,
+        inv:   (0.5 / (sun.sigma * glow).powi(2)) as f32,
         power: strength * sun.power as f32,
         ch:    sun.ch,
         pad:   [0; 3],
@@ -867,12 +1086,12 @@ impl Sim {
       data,
       wgpu::TexelCopyBufferLayout {
         offset:         0,
-        bytes_per_row:  Some(self.g),
+        bytes_per_row:  Some(self.shape.grid),
         rows_per_image: None,
       },
       wgpu::Extent3d {
-        width:                 self.g,
-        height:                self.g,
+        width:                 self.shape.grid,
+        height:                self.shape.grid,
         depth_or_array_layers: 1,
       },
     );
@@ -882,8 +1101,10 @@ impl Sim {
   pub fn reset(&mut self, seed: u32) {
     self.seed = seed;
     self.step_count = 0;
+    self.sun_clock = 0.0;
     self.parity = 0;
-    self.suns = make_suns(seed, self.g);
+    self.suns = make_suns(seed, self.shape.grid, self.shape.lit());
+    self.physics = Physics::new(self.shape, seed);
     self.write_uniforms();
     self.flush_walls();
     let mut encoder = self
@@ -901,7 +1122,7 @@ impl Sim {
         encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
       pass.set_pipeline(&self.pipe_init);
       pass.set_bind_group(0, &self.bg_birth[0], &[]);
-      pass.dispatch_workgroups(self.n.div_ceil(64), 1, 1);
+      pass.dispatch_workgroups(self.shape.n.div_ceil(64), 1, 1);
     }
     self.queue.submit([encoder.finish()]);
     self.stats_step = 0;
@@ -921,7 +1142,7 @@ impl Sim {
     {
       let mut pass =
         encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-      let slots = self.n.div_ceil(64);
+      let slots = self.shape.n.div_ceil(64);
       pass.set_pipeline(&self.pipe_particles);
       pass.set_bind_group(0, &self.bg_particles[p], &[]);
       pass.dispatch_workgroups(slots, 1, 1);
@@ -930,11 +1151,12 @@ impl Sim {
       pass.dispatch_workgroups(slots, 1, 1);
       pass.set_pipeline(&self.pipe_field);
       pass.set_bind_group(0, &self.bg_field[p], &[]);
-      pass.dispatch_workgroups(self.g / 8, self.g / 8, 1);
+      pass.dispatch_workgroups(self.shape.grid / 8, self.shape.grid / 8, 1);
     }
     let index = self.queue.submit([encoder.finish()]);
     self.parity ^= 1;
     self.step_count += 1;
+    self.sun_clock += f64::from(self.params.drift());
     index
   }
 
@@ -955,9 +1177,27 @@ impl Sim {
     height: u32,
   ) {
     self.flush_walls();
+    if !matches!(self.depth, Some((w, h, _)) if w == width && h == height) {
+      let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        label:           Some("depth"),
+        size:            wgpu::Extent3d {
+          width,
+          height,
+          depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count:    1,
+        dimension:       wgpu::TextureDimension::D2,
+        format:          DEPTH,
+        usage:           wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats:    &[],
+      });
+      let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+      self.depth = Some((width, height, view));
+    }
     let (w, h) = (width as f32, height as f32);
     // Pixels per cell.
-    let ppc = w.min(h) / self.g as f32 * self.view.zoom;
+    let ppc = w.min(h) / self.shape.grid as f32 * self.view.zoom;
     let view = ViewGpu {
       cam:        self.view.centre,
       scale:      [2.0 * ppc / w, 2.0 * ppc / h],
@@ -965,7 +1205,8 @@ impl Sim {
       radius_px:  (ppc * self.view.radius).max(0.6),
       field_gain: self.view.field_gain,
       paper:      f32::from(u8::from(self.view.paper)),
-      pad:        [0.0; 3],
+      motion:     f32::from(u8::from(self.view.motion)),
+      pad:        [0.0; 2],
     };
     self
       .queue
@@ -985,7 +1226,16 @@ impl Sim {
             store: wgpu::StoreOp::Store,
           },
         })],
-        depth_stencil_attachment: None,
+        depth_stencil_attachment: self.depth.as_ref().map(|(_, _, view)| {
+          wgpu::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(wgpu::Operations {
+              load:  wgpu::LoadOp::Clear(1.0),
+              store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+          }
+        }),
         timestamp_writes:         None,
         occlusion_query_set:      None,
         multiview_mask:           None,
@@ -995,7 +1245,7 @@ impl Sim {
       pass.set_pipeline(&self.pipe_background);
       pass.draw(0..3, 0..1);
       pass.set_pipeline(&self.pipe_points);
-      pass.draw(0..6, 0..self.n);
+      pass.draw(0..6, 0..self.shape.n);
     }
     self.queue.submit([encoder.finish()]);
   }
@@ -1059,15 +1309,17 @@ impl Sim {
       births:    a[1] / steps,
       deaths:    a[2] / steps,
       energy:    a[3] / 4.0 / alive,
-      weights:   a[4] * 32.0 / alive,
+      weights:   a[4] * 256.0 / alive,
       age:       a[5] * 128.0 / alive,
       writers:   a[6] / alive,
       splitters: a[7] / alive,
       spawns:    a[8] / steps,
       speed:     a[9] / 64.0 / alive,
+      still:     a[14] / alive,
       bonds:     a[10] / alive,
       biters:    a[11] / alive,
       givers:    a[12] / alive,
+      drawn:     a[13] / 32.0 / alive - 1.0,
     };
     Ok(())
   }

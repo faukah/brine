@@ -1,38 +1,68 @@
 //! The window: the world as an image, a HUD over it, controls beside it.
 
 use std::{
-  path::PathBuf,
+  path::{self, Path, PathBuf},
   sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc,
   },
   thread,
   time::{Duration, Instant},
 };
 
 use eframe::{egui, egui_wgpu, wgpu};
-use misstep::{OptionExt as _, Report, Result};
+use misstep::{OptionExt as _, Report, Result, bail, ensure};
 
 use crate::{
   Args,
-  params::{Params, SPECS},
-  shot,
+  control,
+  params::SPECS,
+  shot::{self, Camera, FORMAT},
   sim::{self, Sim},
   walls::Layout,
 };
 
-/// Format of the offscreen texture the world is drawn to. egui expects
-/// textures that are not sRGB-aware, and so do the shaders.
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// What the control socket understands. Paths are the window's own and may
+/// not hold spaces.
+const COMMANDS: &str = "\
+stats                    numbers of the last few steps
+view                     where the window looks: centre in cells, and zoom
+look <x> <y> <zoom>      point the window somewhere
+shot <path> [size] [view | <x> <y> <zoom>]
+                         write a square frame: the whole world, what the
+                         window shows, or a place
+get [name...]            values of tunables
+set <name>=<value>...    change tunables
+save <path>              save the world to a snapshot
+load <path>              replace the world with a snapshot of the same size
+pause | resume           stop stepping, or go on";
 
 /// Never redraw faster than this; the simulation sets the pace beyond it.
 const MIN_FRAME: Duration = Duration::from_millis(6);
 
-const HELP: &str = "drag: paint wall\nshift+drag: erase\nright/middle drag: \
-                    pan\nscroll: zoom\n\nspace: pause\nR: next world   \
-                    shift+R: restart\nL: next layout   C: clear walls\nF: \
-                    field glow   B: ink on paper\n[ ]: brush size\n, .: \
-                    slower / faster\n0: reset view\nH: hide this panel";
+/// What the keys and the pointer do, as the legend shows it: two to a row,
+/// the pointer, the view and the pace on the left, the world and how it is
+/// drawn on the right.
+const KEYS: [(&str, &str); 17] = [
+  ("drag", "paint wall"),
+  ("R", "next world"),
+  ("shift drag", "erase wall"),
+  ("shift R", "restart this world"),
+  ("[ ]", "brush size"),
+  ("L", "next layout of walls"),
+  ("right/middle drag", "pan"),
+  ("C", "clear walls"),
+  ("scroll", "zoom"),
+  ("F", "field glow"),
+  ("0", "reset view"),
+  ("B", "ink on paper"),
+  ("space", "pause"),
+  ("M", "colour by movement"),
+  (", .", "slower, faster"),
+  ("H", "hide the panel"),
+  ("?", "hide this legend"),
+];
 
 /// The texture the world is drawn to, shown by egui as an image.
 struct Target {
@@ -98,15 +128,21 @@ struct App {
   last_frame:  Instant,
   stats_steps: u32,
 
-  layout:     usize,
-  brush:      f32,
+  layout:      usize,
+  brush:       f32,
   /// Where the previous wall stroke ended, in cells.
-  last_paint: Option<[f32; 2]>,
+  last_paint:  Option<[f32; 2]>,
   /// Glow level to restore when the field view is toggled back on.
-  glow:       f32,
-  show_panel: bool,
-  error:      Option<String>,
-  smoke:      Option<Smoke>,
+  glow:        f32,
+  show_panel:  bool,
+  show_legend: bool,
+  error:       Option<String>,
+  /// What came of the last snapshot asked for in the panel.
+  notice:      Option<String>,
+  smoke:       Option<Smoke>,
+  /// Lines other processes send over the control socket.
+  control:     Option<mpsc::Receiver<control::Request>>,
+  socket:      PathBuf,
 }
 
 impl App {
@@ -115,15 +151,9 @@ impl App {
       .wgpu_render_state
       .clone()
       .context("eframe did not start its wgpu renderer")?;
-    sim::check_adapter(&gpu.adapter, args.n)?;
-    let mut sim = Sim::new(
-      &gpu.device,
-      &gpu.queue,
-      args.n,
-      args.grid,
-      args.seed,
-      FORMAT,
-    )?;
+    let shape = args.shape()?;
+    sim::check_adapter(&gpu.adapter, shape)?;
+    let mut sim = Sim::new(&gpu.device, &gpu.queue, shape, args.seed, FORMAT)?;
     args.apply(&mut sim)?;
     let layout = args
       .layout
@@ -132,6 +162,13 @@ impl App {
       .and_then(|l| Layout::ALL.iter().position(|&a| a == l))
       .unwrap_or(0);
     let info = gpu.adapter.get_info();
+    let socket = args.socket();
+    let wake = cc.egui_ctx.clone();
+    let (control, error) =
+      match control::listen(&socket, move || wake.request_repaint()) {
+        Ok(incoming) => (Some(incoming), None),
+        Err(report) => (None, Some(format!("{report:#}"))),
+      };
     Ok(Self {
       adapter: format!("{} ({:?})", info.name, info.backend),
       glow: sim.view.field_gain,
@@ -151,7 +188,11 @@ impl App {
       brush: 5.0,
       last_paint: None,
       show_panel: true,
-      error: None,
+      show_legend: true,
+      error,
+      notice: None,
+      control,
+      socket,
       smoke: args.frames.map(|frames| {
         Smoke {
           frames,
@@ -169,6 +210,129 @@ impl App {
     if let Err(report) = result {
       self.error.get_or_insert_with(|| format!("{report:#}"));
     }
+  }
+
+  /// Answers whatever came in over the control socket since the last frame.
+  fn answer(&mut self) {
+    let Some(control) = &self.control else {
+      return;
+    };
+    let requests: Vec<control::Request> = control.try_iter().collect();
+    for request in requests {
+      let text = self
+        .obey(&request.line)
+        .unwrap_or_else(|report| format!("error: {report:#}"));
+      // Whoever asked may have hung up since, and then nobody is left to
+      // tell.
+      drop(request.answer.send(text));
+    }
+  }
+
+  /// Does what one line from the control socket asks, and says what came of
+  /// it.
+  fn obey(&mut self, line: &str) -> Result<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words.as_slice() {
+      [] | ["help"] => Ok(COMMANDS.to_owned()),
+      ["stats"] => {
+        Ok(format!(
+          "step {}  {}  {:.0} steps/s{}",
+          self.sim.step_count(),
+          self.sim.stats().line(),
+          self.sps,
+          if self.paused { "  paused" } else { "" },
+        ))
+      },
+      ["view"] => {
+        let view = &self.sim.view;
+        Ok(format!(
+          "centre {:.1} {:.1}  zoom {:.2}  world {} cells",
+          view.centre[0],
+          view.centre[1],
+          view.zoom,
+          self.sim.g(),
+        ))
+      },
+      ["look", x, y, zoom] => {
+        self.sim.view.centre = [x.parse()?, y.parse()?];
+        self.sim.view.zoom = zoom.parse::<f32>()?.clamp(1.0, 64.0);
+        Ok("ok".to_owned())
+      },
+      ["shot", path, place @ ..] => self.shoot(Path::new(path), place),
+      ["get", names @ ..] => {
+        let wanted = SPECS
+          .iter()
+          .zip(&self.sim.params.0)
+          .filter(|(spec, _)| names.is_empty() || names.contains(&spec.name))
+          .map(|(spec, value)| format!("{}={value}", spec.name));
+        Ok(wanted.collect::<Vec<_>>().join("\n"))
+      },
+      ["set", pairs @ ..] if !pairs.is_empty() => {
+        for pair in pairs {
+          let (name, value) = pair
+            .split_once('=')
+            .with_context(|| format!("set wants name=value, got {pair:?}"))?;
+          ensure!(
+            self.sim.params.set(name, value.parse()?),
+            "unknown parameter {name:?}"
+          );
+        }
+        Ok("ok".to_owned())
+      },
+      ["save", path] => {
+        self.sim.save(Path::new(path))?;
+        Ok(format!("saved {path}"))
+      },
+      ["load", path] => {
+        self.sim.load(Path::new(path))?;
+        Ok(format!("loaded {path}"))
+      },
+      ["pause"] => {
+        self.paused = true;
+        Ok("paused".to_owned())
+      },
+      ["resume"] => {
+        self.paused = false;
+        Ok("running".to_owned())
+      },
+      _ => bail!("unknown command {line:?}; help lists them"),
+    }
+  }
+
+  /// Writes a square frame to `path`: of the whole world, of what the window
+  /// shows, or of a place given as centre and zoom. A leading number is the
+  /// side in pixels.
+  fn shoot(&mut self, path: &Path, place: &[&str]) -> Result<String> {
+    let (size, place) = match place.split_first() {
+      Some((first, rest)) if first.parse::<u32>().is_ok() => {
+        (first.parse::<u32>()?, rest)
+      },
+      _ => (2048, place),
+    };
+    ensure!(
+      (64..=8192).contains(&size),
+      "a frame is 64 to 8192 pixels wide"
+    );
+    let half = self.sim.g() as f32 / 2.0;
+    let (centre, zoom): ([f32; 2], f32) = match place {
+      [] => ([half, half], 1.0),
+      ["view"] => (self.sim.view.centre, self.sim.view.zoom),
+      [x, y, zoom] => ([x.parse()?, y.parse()?], zoom.parse()?),
+      _ => bail!("shot wants: path [size] [view | x y zoom]"),
+    };
+    let camera = Camera::new(&self.gpu.device, size);
+    let seen = (self.sim.view.centre, self.sim.view.zoom);
+    (self.sim.view.centre, self.sim.view.zoom) = (centre, zoom);
+    let shot =
+      camera.shoot(&self.gpu.device, &self.gpu.queue, &mut self.sim, path);
+    (self.sim.view.centre, self.sim.view.zoom) = seen;
+    shot?;
+    Ok(format!(
+      "wrote {}  centre {:.1} {:.1}  zoom {zoom:.2}",
+      path.display(),
+      centre[0],
+      centre[1],
+    ))
   }
 
   /// One line on how fast the window is running.
@@ -252,11 +416,14 @@ impl App {
         Key::F,
         Key::H,
         Key::B,
+        Key::M,
         Key::Num0,
         Key::OpenBracket,
         Key::CloseBracket,
         Key::Comma,
         Key::Period,
+        Key::Questionmark,
+        Key::Slash,
       ];
       (keys.map(|k| i.key_pressed(k)), i.modifiers.shift)
     });
@@ -268,11 +435,14 @@ impl App {
       glow,
       panel,
       paper,
+      motion,
       zero,
       smaller,
       larger,
       slower,
       faster,
+      legend,
+      slash,
     ] = pressed;
     if space {
       self.paused = !self.paused;
@@ -294,8 +464,14 @@ impl App {
     if panel {
       self.show_panel = !self.show_panel;
     }
+    if legend || slash {
+      self.show_legend = !self.show_legend;
+    }
     if paper {
       self.sim.view.paper = !self.sim.view.paper;
+    }
+    if motion {
+      self.sim.view.motion = !self.sim.view.motion;
     }
     if zero {
       self.reset_view();
@@ -461,12 +637,14 @@ impl App {
   fn controls(&mut self, ui: &mut egui::Ui) {
     ui.heading("brine");
     ui.small(&self.adapter);
+    let shape = self.sim.shape();
     ui.small(format!(
-      "{} particles, up to {} weights each ({} MiB), {}² × 16 field",
-      self.sim.n(),
-      sim::MAX_WEIGHTS,
-      sim::weight_bytes(self.sim.n()) >> 20,
-      self.sim.g(),
+      "{} particles, up to {} weights each ({} MiB), {}² × {} field",
+      shape.n,
+      shape.max_weights(),
+      shape.weight_bytes() >> 20,
+      shape.grid,
+      shape.channels,
     ));
     if let Some(error) = &self.error {
       ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -490,6 +668,25 @@ impl App {
       self.sim.seed(),
       self.sim.step_count()
     ));
+    let save = ui.button("save snapshot").on_hover_text(
+      "writes the whole world to a file in the working directory, to start \
+       from again with --load; the nets make it large",
+    );
+    if save.clicked() {
+      let name =
+        format!("brine-{}-{}.snap", self.sim.seed(), self.sim.step_count());
+      let path = path::absolute(&name).unwrap_or_else(|_| name.into());
+      self.notice = Some(match self.sim.save(&path) {
+        Ok(()) => format!("saved {}", path.display()),
+        Err(report) => format!("{report:#}"),
+      });
+    }
+    if let Some(notice) = &self.notice {
+      ui.small(notice);
+    }
+    if self.control.is_some() {
+      ui.small(format!("listening on {}", self.socket.display()));
+    }
     ui.add(
       egui::Slider::new(&mut self.target_sps, 1.0..=4000.0)
         .logarithmic(true)
@@ -514,11 +711,13 @@ impl App {
       row("weights in use", format!("{:.0}", s.weights));
       row("age", format!("{:.0}", s.age));
       row("speed", format!("{:.3}", s.speed));
+      row("at rest", format!("{:.0}%", s.still * 100.0));
       row("want to split", format!("{:.0}%", s.splitters * 100.0));
       row("writing", format!("{:.0}%", s.writers * 100.0));
       row("bonds each", format!("{:.2}", s.bonds));
       row("giving", format!("{:.0}%", s.givers * 100.0));
       row("biting", format!("{:.0}%", s.biters * 100.0));
+      row("drawn to food", format!("{:+.2}", s.drawn));
       row("ms / step", format!("{:.2}", self.step_ms));
     });
     ui.separator();
@@ -543,6 +742,8 @@ impl App {
       egui::Slider::new(&mut view.radius, 0.2..=2.0).text("particle size"),
     );
     ui.checkbox(&mut view.paper, "ink on paper");
+    ui.checkbox(&mut view.motion, "colour by movement")
+      .on_hover_text("hue: which way it moves; brightness: how fast");
     if ui.button("reset view").clicked() {
       self.reset_view();
     }
@@ -552,18 +753,51 @@ impl App {
       .default_open(true)
       .show(ui, |ui| {
         if ui.button("defaults").clicked() {
-          self.sim.params = Params::default();
+          self.sim.params = self.sim.defaults;
         }
         for (spec, value) in SPECS.iter().zip(&mut self.sim.params.0) {
           ui.add(
             egui::Slider::new(value, spec.min..=spec.max)
               .logarithmic(spec.log)
+              // where a logarithmic slider that starts at zero really starts
+              .smallest_positive(f64::from(spec.max) * 1e-3)
               .text(spec.name),
           )
           .on_hover_text(spec.help);
         }
       });
-    ui.collapsing("help", |ui| ui.monospace(HELP));
+  }
+
+  /// The legend of keys in the bottom left corner of the world, or, while
+  /// it is hidden, the key that brings it back. Clicks go through it.
+  fn legend(&self, ctx: &egui::Context) {
+    let frame = egui::Frame::new()
+      .fill(egui::Color32::from_black_alpha(200))
+      .corner_radius(4.0)
+      .inner_margin(8.0);
+    egui::Area::new(egui::Id::unique("legend"))
+      .anchor(egui::Align2::LEFT_BOTTOM, [10.0, -10.0])
+      .interactable(false)
+      .show(ctx, |ui| {
+        frame.show(ui, |ui| {
+          if !self.show_legend {
+            ui.small("? keys");
+            return;
+          }
+          egui::Grid::new("keys")
+            .num_columns(4)
+            .spacing([10.0, 3.0])
+            .show(ui, |ui| {
+              for row in KEYS.chunks(2) {
+                for (key, does) in row {
+                  ui.label(egui::RichText::new(*key).monospace().strong());
+                  ui.label(*does);
+                }
+                ui.end_row();
+              }
+            });
+        });
+      });
   }
 }
 
@@ -577,6 +811,7 @@ impl eframe::App for App {
     let dt = (now - self.last_frame).as_secs_f32().min(0.1);
     self.last_frame = now;
     self.advance(dt);
+    self.answer();
     if let Some(mut smoke) = self.smoke.take() {
       if smoke.tick(ctx, || self.rates()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -599,17 +834,18 @@ impl eframe::App for App {
     egui::CentralPanel::default()
       .frame(egui::Frame::NONE)
       .show(ui, |ui| self.world(ui));
+    self.legend(ui.ctx());
   }
 }
 
 /// Opens the window and runs until it is closed.
 pub fn run(args: Args) -> Result<()> {
-  let n = args.n;
+  let shape = args.shape()?;
   let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
   setup.instance_descriptor.backends = wgpu::Backends::PRIMARY;
   setup.power_preference = wgpu::PowerPreference::HighPerformance;
   setup.device_descriptor =
-    Arc::new(move |adapter| sim::device_descriptor(adapter, n));
+    Arc::new(move |adapter| sim::device_descriptor(adapter, shape));
   let options = eframe::NativeOptions {
     viewport: egui::ViewportBuilder::default()
       .with_title("brine")

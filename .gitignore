@@ -4,3 +4,6 @@
 # Nix
 /.direnv/
 /result*
+
+# Notes and footage gathered from elsewhere
+/research/

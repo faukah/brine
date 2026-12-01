@@ -34,7 +34,7 @@ const fn spec(
   }
 }
 
-pub const COUNT: usize = 37;
+pub const COUNT: usize = 48;
 
 /// Floats that bring the block of tunables up to the 16-byte boundary the
 /// shader's arrays start on.
@@ -65,8 +65,11 @@ const fn slot(name: &str) -> usize {
   i
 }
 
-/// The one tunable the host reads itself.
+/// The tunables the host reads itself.
 const SUN: usize = slot("sun");
+const LEAK: usize = slot("leak");
+const DRIFT: usize = slot("drift");
+const GLOW: usize = slot("glow");
 
 pub const SPECS: [Spec; COUNT] = [
   spec(
@@ -87,7 +90,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "param_cost",
-    5e-8,
+    5e-9,
     1e-9,
     1e-5,
     true,
@@ -131,7 +134,8 @@ pub const SPECS: [Spec; COUNT] = [
     0.0,
     2.0,
     false,
-    "random wobble of the heading per step, in radians",
+    "random wobble per step: of the heading, in radians, or of the velocity \
+     of one that does not steer, in cells",
   ),
   spec(
     "split_min_e",
@@ -185,7 +189,7 @@ pub const SPECS: [Spec; COUNT] = [
     "spawn_prob",
     2e-5,
     1e-7,
-    1e-2,
+    1.0,
     true,
     "per dead slot per step: spontaneous random organism",
   ),
@@ -207,7 +211,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "field_init",
-    0.1,
+    0.3,
     0.0,
     2.0,
     false,
@@ -223,8 +227,8 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "sun",
-    0.008,
-    1e-4,
+    0.0045,
+    0.0,
     0.05,
     true,
     "peak energy injected per cell per step at a sun's centre",
@@ -239,7 +243,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "heat",
-    0.3,
+    0.1,
     0.0,
     1.0,
     false,
@@ -271,7 +275,7 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "tox",
-    0.3,
+    1.0,
     0.0,
     1.0,
     false,
@@ -362,12 +366,100 @@ pub const SPECS: [Spec; COUNT] = [
   ),
   spec(
     "touch",
-    1.0,
+    0.0,
     0.0,
     1.0,
     false,
     "above a half, particles shove, hold, feed and bite each other; below, \
      they meet only through the field",
+  ),
+  spec(
+    "excrete",
+    1.0,
+    0.0,
+    1.0,
+    false,
+    "above a half, a particle takes from the field only what feeds it and its \
+     waste feeds its own kind; below, it takes its share of everything and \
+     its waste is what poisons it",
+  ),
+  spec(
+    "crave",
+    1.0,
+    0.0,
+    1.0,
+    false,
+    "how far a newcomer starts out drawn to what feeds it; it mutates from \
+     there",
+  ),
+  spec(
+    "leak",
+    0.03,
+    0.0001,
+    0.2,
+    true,
+    "least share of the food in a cell that is lost each step",
+  ),
+  spec("suns", 256.0, 1.0, 256.0, true, "how many suns shine"),
+  spec(
+    "drift",
+    3.0,
+    0.1,
+    100.0,
+    true,
+    "how fast the suns wander, against one lap in 8,000 to 24,000 steps",
+  ),
+  spec(
+    "glow",
+    0.5,
+    0.1,
+    3.0,
+    true,
+    "how wide the suns are, against 1% to 3% of the world",
+  ),
+  spec(
+    "passive",
+    0.0,
+    0.0,
+    1.0,
+    false,
+    "above a half, a particle does not steer: the field pushes it toward what \
+     it likes and it comes to rest where the pushes balance",
+  ),
+  spec(
+    "force",
+    1.0,
+    0.001,
+    10.0,
+    true,
+    "how hard the field pushes a particle that does not steer",
+  ),
+  spec(
+    "glide",
+    0.9,
+    0.0,
+    0.999,
+    false,
+    "share of its velocity a particle that does not steer keeps each step",
+  ),
+  spec(
+    "flock",
+    1.0,
+    0.0,
+    1.0,
+    false,
+    "how far a newcomer starts out drawn to the signals it makes and put off \
+     by the rest; at zero each signal pulls or pushes it at random",
+  ),
+  spec(
+    "aim",
+    0.0,
+    0.0,
+    8.0,
+    false,
+    "how far to one side of itself a particle that does not steer may leave \
+     its signals, in cells. Which side is in its genome, so a family that \
+     likes its own signals travels",
   ),
 ];
 
@@ -393,5 +485,17 @@ impl Params {
 
   pub const fn sun(&self) -> f32 {
     self.0[SUN]
+  }
+
+  pub const fn leak(&self) -> f32 {
+    self.0[LEAK]
+  }
+
+  pub const fn drift(&self) -> f32 {
+    self.0[DRIFT]
+  }
+
+  pub const fn glow(&self) -> f32 {
+    self.0[GLOW]
   }
 }

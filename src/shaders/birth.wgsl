@@ -25,27 +25,27 @@ fn settle(i: u32, p: P) {
   ps[i] = p;
 }
 
-// chemistry is a tradeoff over the ten food channels: zero mean, unit norm
+// chemistry is a tradeoff over the food channels: zero mean, unit norm
 fn normE(i: u32) {
   var m = 0.0;
-  for (var k = 0u; k < 4u; k++) { m += dot(gn[i].e[k] * foodMask(k), vec4f(1.0)); }
-  m = m / 10.0;
+  for (var k = 0u; k < L; k++) { m += dot(gn[i].e[k] * foodMask(k), vec4f(1.0)); }
+  m = m / f32(FOOD);
   var n = 0.0;
-  for (var k = 0u; k < 4u; k++) {
+  for (var k = 0u; k < L; k++) {
     let e = (gn[i].e[k] - vec4f(m)) * foodMask(k);
     gn[i].e[k] = e;
     n += dot(e, e);
   }
   let s = 1.0 / sqrt(max(n, 1e-8));
-  for (var k = 0u; k < 4u; k++) { gn[i].e[k] = gn[i].e[k] * s; }
+  for (var k = 0u; k < L; k++) { gn[i].e[k] = gn[i].e[k] * s; }
 }
 
 // ...and so is the push/pull: unit norm, so nobody can evolve to simply ignore the field
 fn normV(i: u32) {
   var n = 0.0;
-  for (var k = 0u; k < 4u; k++) { n += dot(gn[i].v[k], gn[i].v[k]); }
+  for (var k = 0u; k < L; k++) { n += dot(gn[i].v[k], gn[i].v[k]); }
   let s = 1.0 / sqrt(max(n, 1e-8));
-  for (var k = 0u; k < 4u; k++) { gn[i].v[k] = gn[i].v[k] * s; }
+  for (var k = 0u; k < L; k++) { gn[i].v[k] = gn[i].v[k] * s; }
 }
 
 // The founding colony a spot belongs to: the nearest of one randomly placed site per PATCH-sized square.
@@ -77,33 +77,36 @@ fn spawn(i: u32, s0: u32, gseed: u32, pos: vec2f) {
   p.flags = 1u;
   p.childE = 0.0;
   p.heading = rs(&rng) * 6.2831853;
-  p.h = 4u + u32(rs(&g) * 17.0);
+  p.h = HM / 5u + u32(rs(&g) * f32(HM - HM / 5u + 1u));
   p.hue = rs(&g);
   p.range = exp(rs(&g) * 2.77);
   p.bond = vec4u(0u);
   let wb = i * WORDS;
   for (var w = 0u; w < WORDS; w++) { wt[wb + w] = pcg(g ^ (w * 0x9E3779B9u)); }
-  for (var k = 0u; k < 4u; k++) {
-    gn[i].e[k] = vec4f(rn(&g), rn(&g), rn(&g), rn(&g));
-    // food pulls or pushes a newcomer only weakly; what moves it is who is around
-    gn[i].v[k] = vec4f(rn(&g), rn(&g), rn(&g), rn(&g)) * 0.4;
-  }
-  // Each newcomer is loud on a random few of the five signal channels and drawn to those, the way cells that
-  // stick to their own kind sort into tissues; the other channels mostly put it off. All of it then mutates
-  // like any other chemistry.
-  var loud: array<f32, 5>;
-  var pull: array<f32, 5>;
-  let sure = u32(rs(&g) * 5.0);
-  for (var k = 0u; k < 5u; k++) {
-    loud[k] = f32(rs(&g) < 0.4 || k == sure);
-    pull[k] = mix(-0.3 + rn(&g) * 0.3, 0.6 + 0.4 * rs(&g), loud[k]);
-  }
-  gn[i].s[0] = vec4f(loud[0], loud[1], loud[2], loud[3]);
-  gn[i].s[1] = vec4f(loud[4], 0.0, 0.0, 0.0);
-  gn[i].v[2] = vec4f(gn[i].v[2].xy, pull[0], pull[1]);
-  gn[i].v[3] = vec4f(pull[2], pull[3], pull[4], 0.0);
+  for (var k = 0u; k < L; k++) { gn[i].e[k] = vec4f(rn(&g), rn(&g), rn(&g), rn(&g)); }
   normE(i);
+  for (var k = 0u; k < L; k++) {
+    // With no craving, food pulls or pushes a newcomer only weakly and at random. With it, a newcomer is
+    // drawn to what feeds it and put off by what poisons it.
+    gn[i].v[k] = mix(vec4f(rn(&g), rn(&g), rn(&g), rn(&g)) * 0.4, gn[i].e[k], u.crave);
+  }
+  // Each newcomer is loud on a random few of the signal channels and drawn to those, the way cells that stick
+  // to their own kind sort into tissues; the other channels mostly put it off. All of it then mutates like any
+  // other chemistry. Presence starts out meaning nothing to it.
+  for (var k = 0u; k < SV4; k++) { gn[i].s[k] = vec4f(0.0); }
+  let sure = u32(rs(&g) * f32(SIG));
+  for (var q = 0u; q < SIG; q++) {
+    let loud = f32(rs(&g) < 0.4 || q == sure);
+    let pull = mix(rn(&g) * 0.6, mix(-0.3 + rn(&g) * 0.3, 0.6 + 0.4 * rs(&g), loud), u.flock);
+    let c = FOOD + q;
+    gn[i].s[q >> 2u][q & 3u] = loud;
+    gn[i].v[c >> 2u][c & 3u] = pull;
+  }
+  gn[i].v[L - 1u].w = 0.0;
   normV(i);
+  // to which side of itself it leaves its signals: any, and any distance up to the furthest
+  let side = rs(&g) * 6.2831853;
+  gn[i].a = vec4f(vec2f(cos(side), sin(side)) * rs(&g), 0.0, 0.0);
   for (var j = 0u; j < HV4; j++) { hs[i * HV4 + j] = vec4f(0.0); }
   settle(i, p);
 }
@@ -188,19 +191,23 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // mutated chemistry
   var mc = u.mutChem;
   if (rs(&rng) < 0.02) { mc *= 8.0; }
-  for (var k = 0u; k < 4u; k++) {
+  for (var k = 0u; k < L; k++) {
     gn[i].e[k] = gn[parent].e[k] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc;
     gn[i].v[k] = gn[parent].v[k] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc;
   }
-  gn[i].s[0] = clamp(gn[parent].s[0] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc, vec4f(0.0), vec4f(1.0));
-  gn[i].s[1] = vec4f(clamp(gn[parent].s[1].x + rn(&rng) * mc, 0.0, 1.0), 0.0, 0.0, 0.0);
+  for (var k = 0u; k < SV4; k++) {
+    let s = gn[parent].s[k] + vec4f(rn(&rng), rn(&rng), rn(&rng), rn(&rng)) * mc;
+    gn[i].s[k] = clamp(s, vec4f(0.0), vec4f(1.0)) * before(k, SIG);
+  }
+  let a = gn[parent].a.xy + vec2f(rn(&rng), rn(&rng)) * mc;
+  gn[i].a = vec4f(a / max(length(a), 1.0), 0.0, 0.0);
   normE(i);
   normV(i);
   p.range = clamp(pp.range * exp(rn(&rng) * 0.08), 0.75, 24.0);
 
   // mutated architecture
   var h = i32(pp.h);
-  if (rs(&rng) < 0.08) { h += i32(rs(&rng) * 5.0) - 2; }
+  if (rs(&rng) < 0.08) { h += (i32(rs(&rng) * 5.0) - 2) * i32(max(HM / 20u, 1u)); }
   p.h = u32(clamp(h, 2, i32(HM)));
   // a colour that drifts with descent, so relatives look alike
   p.hue = fract(pp.hue + rn(&rng) * mc * 0.15 + 1.0);

@@ -1,16 +1,29 @@
-// Shared by every shader. N, G, GI, GF are prepended by the host.
-const F: u32 = 16u;
-const IN_V4: u32 = 8u;    // 16 field values + (better ahead, better right, speed, net gain) + (energy, age, crowd, 1)
-                          // + nearest other (closeness, kinship, its energy against mine, my bonds) + (it ahead, it right, bond drag ahead, drag right)
-const HM: u32 = 20u;      // widest recurrent state
-const HV4: u32 = 5u;      // HM / 4
-const OUT: u32 = 27u;     // split gate, child share, write gate, write amount, 10 food aims, 5 signal volumes, pace, aim, agility,
-                          // grip, give, bite, approach, follow
-const WX: u32 = 160u;     // HM * IN_V4 words: input -> state
-const WH: u32 = 100u;     // HM * HV4 words: state -> state
-const WORDS: u32 = 395u;  // WX + WH + OUT * HV4 u32 words per particle, 4 int8 weights each
+// Shared by every shader. The host prepends N, G, GI, GF; the widest recurrent state a net may have, HM (a
+// multiple of four) with HV4 = HM / 4; and the number of field channels F with L = F / 4, the layers of the
+// field texture, four channels to a layer.
+//
+// Channels in order: LIT food channels that get light, then food only life fills, up to FOOD; then SIG signals
+// nobody can eat; the last one is presence.
+const SIG: u32 = F / 4u + 1u;
+const FOOD: u32 = F - SIG - 1u;
+const LIT: u32 = 3u * F / 8u;
+const SV4: u32 = (SIG + 3u) / 4u; // vec4s that hold a genome's say on the signal channels
+const LMAX: u32 = 8u;             // layers the uniform block has room for
+// Net inputs: F field values + (better ahead, better right, speed, net gain) + (energy, age, crowd, 1)
+// + nearest other (closeness, kinship, its energy against mine, my bonds) + (it ahead, it right, bond drag
+// ahead, drag right).
+const IN_V4: u32 = L + 4u;
+// Net outputs: split gate, child share, write gate, write amount; from O_AIM one aim per food channel; from
+// O_SIG one volume per signal; from O_ACT pace, aim, agility, grip, give, bite, approach, follow.
+const OUT: u32 = F + 11u;
+const O_AIM: u32 = 4u;
+const O_SIG: u32 = 4u + FOOD;
+const O_ACT: u32 = O_SIG + SIG;
+const WX: u32 = HM * IN_V4;            // words: input -> state
+const WH: u32 = HM * HV4;              // words: state -> state
+const WORDS: u32 = WX + WH + OUT * HV4; // u32 words per particle, 4 int8 weights each
 const KT: u32 = 4u;       // particles a cell can list for its neighbours to find
-const K_SUN: u32 = 24u;
+const K_SUN: u32 = 256u; // most suns there can be; u.suns of them shine
 const SCALE: f32 = 65536.0;
 const PATCH: f32 = 32.0;   // size of a founding colony, in cells; G is a multiple of it
 const AIM: f32 = 3.0;       // how far ahead of or behind itself a particle can write, in cells
@@ -26,9 +39,12 @@ struct U {
   signal: f32, tox: f32, turf: f32, roam: f32,
   cling: f32, crowd: f32, spring: f32, firm: f32,
   bite: f32, spoils: f32, share: f32, heed: f32,
-  touch: f32,
-  decay: array<vec4f, 4>,
-  diff: array<vec4f, 4>,
+  touch: f32, excrete: f32, crave: f32, leak: f32,
+  suns: f32, drift: f32, glow: f32,
+  passive: f32, force: f32, glide: f32, flock: f32,
+  aim: f32,
+  decay: array<vec4f, LMAX>,
+  diff: array<vec4f, LMAX>,
 }
 struct P {
   pos: vec2f, vel: vec2f,
@@ -36,9 +52,10 @@ struct P {
   h: u32, hue: f32, range: f32, heading: f32,
   bond: vec4u, // who it holds on to, as slot + 1; 0 is an empty hand
 }
-// e: what taking in each channel is worth. v: which way each channel pulls. s: how loud this one is on each of
-// the five signal channels (s[0] and s[1].x).
-struct Gn { e: array<vec4f, 4>, v: array<vec4f, 4>, s: array<vec4f, 2> }
+// e: what taking in each channel is worth. v: which way each channel pulls. s: how loud this one is on each
+// signal channel, signal q in s[q / 4][q % 4]. a.xy: to which side of itself one that drifts leaves its signals,
+// and how far, as a share of u.aim.
+struct Gn { e: array<vec4f, L>, v: array<vec4f, L>, s: array<vec4f, SV4>, a: vec4f }
 
 fn pcg(v: u32) -> u32 {
   let s = v * 747796405u + 2891336453u;
@@ -47,13 +64,12 @@ fn pcg(v: u32) -> u32 {
 }
 fn rs(s: ptr<function, u32>) -> f32 { *s = pcg(*s); return f32(*s >> 8u) * (1.0 / 16777216.0); }
 fn rn(s: ptr<function, u32>) -> f32 { return (rs(s) + rs(s) + rs(s) + rs(s) - 2.0) * 1.7320508; }
-// Channels 0..9 are food (0..5 lit, 6..9 only ever excreted), 10..14 are
-// signals nobody can eat, 15 is presence. This picks the food out of texture k.
-fn foodMask(k: u32) -> vec4f {
-  if (k < 2u) { return vec4f(1.0); }
-  if (k == 2u) { return vec4f(1.0, 1.0, 0.0, 0.0); }
-  return vec4f(0.0);
+// One for each of the four channels of layer k that comes before channel `end`.
+fn before(k: u32, end: u32) -> vec4f {
+  return select(vec4f(0.0), vec4f(1.0), vec4u(4u * k) + vec4u(0u, 1u, 2u, 3u) < vec4u(end));
 }
+// Picks the food out of layer k.
+fn foodMask(k: u32) -> vec4f { return before(k, FOOD); }
 // The short way from a to b on the torus.
 fn toward(a: vec2f, b: vec2f) -> vec2f { let d = b - a; return d - GF * round(d / GF); }
 fn wrapCell(c: vec2i) -> vec2i { return ((c % GI) + GI) % GI; }
