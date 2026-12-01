@@ -717,11 +717,21 @@ impl Sim {
       shape.layers(),
       include_str!("shaders/common.wgsl")
     );
+    // wgpu counts the turns of every shader loop, to break out of one that
+    // would never end. The counting alone takes a third of a step.
+    let checks = wgpu::ShaderRuntimeChecks {
+      force_loop_bounding: false,
+      ..wgpu::ShaderRuntimeChecks::checked()
+    };
     let module = |label: &str, body: &str| {
-      device.create_shader_module(wgpu::ShaderModuleDescriptor {
+      let descriptor = wgpu::ShaderModuleDescriptor {
         label:  Some(label),
         source: wgpu::ShaderSource::Wgsl(format!("{common}\n{body}").into()),
-      })
+      };
+      // SAFETY: every loop in the shaders is a `for` over a counter that only
+      // goes up, to a bound that does not change while it runs, so none runs
+      // forever. Accesses stay bounds-checked.
+      unsafe { device.create_shader_module_trusted(descriptor, checks) }
     };
     let mod_particles =
       module("particles", include_str!("shaders/particle.wgsl"));
