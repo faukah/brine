@@ -62,13 +62,16 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
   if args.profile {
     sim.time_passes()?;
   }
-  let mut spent = [0.0_f32; sim::PASSES.len()];
+  // What each pass took in each step since the last report. Other programs
+  // use the GPU too, so the median is reported: it ignores the steps they
+  // held up.
+  let mut spent: [Vec<f32>; sim::PASSES.len()] = Default::default();
   let mut lap = Instant::now();
   for step in 1..=steps {
     let index = sim.step();
     if args.profile {
-      for (sum, ms) in spent.iter_mut().zip(sim.pass_ms()?) {
-        *sum += ms;
+      for (pass, ms) in spent.iter_mut().zip(sim.pass_ms()?) {
+        pass.push(ms);
       }
     }
     // Never let more than a few steps queue up ahead of the GPU.
@@ -91,8 +94,10 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
         let each: Vec<String> = sim::PASSES
           .iter()
           .zip(&mut spent)
-          .map(|(name, sum)| {
-            let ms = mem::take(sum) / every as f32;
+          .map(|(name, pass)| {
+            let mut pass = mem::take(pass);
+            pass.sort_by(f32::total_cmp);
+            let ms = pass.get(pass.len() / 2).copied().unwrap_or(0.0);
             format!("{name} {ms:.2} ms")
           })
           .collect();
