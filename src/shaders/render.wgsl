@@ -32,8 +32,12 @@ fn bgFS(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   var col = vec3f(0.0);
   if (v.fieldGain > 0.0) {
     // every channel but presence, each in a hue of its own
-    for (var k = 0u; k < F - 1u; k++) {
-      col += hsv(f32(k) / f32(F) + 0.03, 0.85, 1.0) * textureLoad(fld, c, k >> 2u, 0)[k & 3u];
+    for (var l = 0u; l < L; l++) {
+      let f = textureLoad(fld, c, l, 0);
+      for (var m = 0u; m < 4u; m++) {
+        let k = l * 4u + m;
+        if (k < F - 1u) { col += hsv(f32(k) / f32(F) + 0.03, 0.85, 1.0) * f[m]; }
+      }
     }
     col = (vec3f(1.0) - exp(-col * v.fieldGain)) * 0.5;
   }

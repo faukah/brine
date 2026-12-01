@@ -72,6 +72,11 @@ impl Walls {
   }
 
   /// The bitmap, if it changed since the last call.
+  /// Whether the walls changed since they were last handed to the GPU.
+  pub const fn dirty(&self) -> bool {
+    self.dirty
+  }
+
   pub fn take_dirty(&mut self) -> Option<&[u8]> {
     core::mem::take(&mut self.dirty).then_some(self.data.as_slice())
   }

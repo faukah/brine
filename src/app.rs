@@ -1,6 +1,7 @@
 //! The window: the world as an image, a HUD over it, controls beside it.
 
 use std::{
+  mem,
   path::{self, Path, PathBuf},
   sync::{
     Arc,
@@ -38,8 +39,11 @@ save <path>              save the world to a snapshot
 load <path>              replace the world with a snapshot of the same size
 pause | resume           stop stepping, or go on";
 
-/// Never redraw faster than this; the simulation sets the pace beyond it.
-const MIN_FRAME: Duration = Duration::from_millis(6);
+/// Never redraw the window faster than this.
+const MIN_FRAME: Duration = Duration::from_millis(8);
+/// Never redraw the world faster than this for its steps alone: every
+/// redraw is time the GPU does not step in.
+const MIN_WORLD_FRAME: Duration = Duration::from_millis(16);
 
 /// What the keys and the pointer do, as the legend shows it: two to a row,
 /// the pointer, the view and the pace on the left, the world and how it is
@@ -69,6 +73,14 @@ struct Target {
   size: [u32; 2],
   view: wgpu::TextureView,
   id:   egui::TextureId,
+}
+
+/// What the world was last drawn with, at which step, and when.
+struct Drawn {
+  view: sim::View,
+  size: [u32; 2],
+  step: u32,
+  at:   Instant,
 }
 
 /// A run that screenshots its own window after some frames and quits, to
@@ -108,25 +120,40 @@ impl Smoke {
   }
 }
 
+/// How fast the world is stepped and the window drawn.
+struct Pace {
+  /// Steps per second to aim for.
+  target_sps:  f32,
+  /// Milliseconds a frame may take, steps and drawing together.
+  budget_ms:   f32,
+  /// Fractional steps owed.
+  owed:        f32,
+  /// Smoothed milliseconds a step takes, with its share of the drawing.
+  step_ms:     f32,
+  /// Steps the GPU had yet to finish when the last frame left.
+  queued:      u32,
+  /// Whether the last frame queued as many steps as the budget allows.
+  capped:      bool,
+  /// Steps to queue per call while the window is out of sight.
+  batch:       f32,
+  /// Whether the window was drawn since the last call to `logic`.
+  shown:       bool,
+  sps:         f32,
+  fps:         f32,
+  last_frame:  Instant,
+  stats_steps: u32,
+}
+
 struct App {
   gpu:     egui_wgpu::RenderState,
   adapter: String,
   sim:     Sim,
   target:  Option<Target>,
 
-  paused:      bool,
-  /// Steps per second to aim for.
-  target_sps:  f32,
-  /// Milliseconds of simulation allowed per frame.
-  budget_ms:   f32,
-  /// Fractional steps owed.
-  owed:        f32,
-  /// Smoothed GPU milliseconds per step.
-  step_ms:     f32,
-  sps:         f32,
-  fps:         f32,
-  last_frame:  Instant,
-  stats_steps: u32,
+  paused: bool,
+  pace:   Pace,
+  /// `None` has the world drawn anew whatever it was last drawn with.
+  drawn:  Option<Drawn>,
 
   layout:      usize,
   brush:       f32,
@@ -176,14 +203,21 @@ impl App {
       sim,
       target: None,
       paused: false,
-      target_sps: 1000.0,
-      budget_ms: 14.0,
-      owed: 0.0,
-      step_ms: 8.0,
-      sps: 0.0,
-      fps: 60.0,
-      last_frame: Instant::now(),
-      stats_steps: 0,
+      pace: Pace {
+        target_sps:  1000.0,
+        budget_ms:   32.0,
+        owed:        0.0,
+        step_ms:     8.0,
+        queued:      0,
+        capped:      false,
+        batch:       4.0,
+        shown:       true,
+        sps:         0.0,
+        fps:         60.0,
+        last_frame:  Instant::now(),
+        stats_steps: 0,
+      },
+      drawn: None,
       layout,
       brush: 5.0,
       last_paint: None,
@@ -239,7 +273,7 @@ impl App {
           "step {}  {}  {:.0} steps/s{}",
           self.sim.step_count(),
           self.sim.stats().line(),
-          self.sps,
+          self.pace.sps,
           if self.paused { "  paused" } else { "" },
         ))
       },
@@ -285,6 +319,7 @@ impl App {
       },
       ["load", path] => {
         self.sim.load(Path::new(path))?;
+        self.drawn = None;
         Ok(format!("loaded {path}"))
       },
       ["pause"] => {
@@ -340,9 +375,9 @@ impl App {
     format!(
       "{}: {:.0} steps/s  {:.0} fps  {:.2} ms/step  pop {:.0}  step {}{}",
       self.adapter,
-      self.sps,
-      self.fps,
-      self.step_ms,
+      self.pace.sps,
+      self.pace.fps,
+      self.pace.step_ms,
       self.sim.stats().pop,
       self.sim.step_count(),
       self
@@ -352,34 +387,69 @@ impl App {
     )
   }
 
-  /// Runs as many steps as the budget allows and waits for the GPU, so the
-  /// frame rate follows what the simulation costs.
-  fn advance(&mut self, dt: f32) {
+  /// Queues the steps of this frame and does not wait for them: the GPU
+  /// works through them while the frame is built, and showing the frame
+  /// waits for them anyway. `dt` is the time since the last frame in seconds.
+  ///
+  /// A window out of sight gets no frames, and this is then called only a
+  /// few times a second. So `hidden` queues what the GPU gets through
+  /// between two calls, found by trial: more after a call that finds it
+  /// idle, less after one that finds it behind.
+  fn advance(&mut self, dt: f32, hidden: bool) {
+    let pending = match self.sim.pending() {
+      Ok(pending) => pending,
+      Err(report) => {
+        self.note::<()>(Err(report));
+        0
+      },
+    };
+    let finished = self.pace.queued.saturating_sub(pending);
+    // A frame that held as many steps as the budget allows took as long as
+    // they did, and the drawing: that is what a step costs here.
+    if finished > 0 && self.pace.capped && !hidden {
+      let each = dt * 1000.0 / finished as f32;
+      self.pace.step_ms =
+        (each - self.pace.step_ms).mul_add(0.1, self.pace.step_ms);
+    }
+    if hidden && pending > 0 {
+      self.pace.batch *= 0.9;
+    } else if hidden && self.pace.capped {
+      self.pace.batch = self.pace.batch.mul_add(1.2, 1.0);
+    }
+    self.pace.batch = self.pace.batch.clamp(1.0, 1024.0);
     let mut steps = 0_u32;
+    self.pace.capped = false;
     if !self.paused {
-      let most = (self.budget_ms / self.step_ms).clamp(1.0, 512.0);
-      self.owed = self.target_sps.mul_add(dt, self.owed).min(most);
-      steps = self.owed as u32;
-      self.owed -= steps as f32;
-      let started = Instant::now();
-      let mut last = None;
+      let most = if hidden {
+        self.pace.batch
+      } else {
+        (self.pace.budget_ms / self.pace.step_ms).clamp(1.0, 512.0)
+      };
+      self.pace.owed = self
+        .pace
+        .target_sps
+        .mul_add(dt.min(0.1), self.pace.owed)
+        .min(most);
+      // Where showing a frame does not wait for the GPU, steps would pile
+      // up: never more than two frames' worth.
+      let room = (2 * most.ceil() as u32).saturating_sub(pending);
+      steps = (self.pace.owed as u32).min(room);
+      self.pace.capped = steps as f32 > most - 1.0;
+      self.pace.owed -= steps as f32;
       for _ in 0..steps {
-        last = Some(self.sim.step());
-      }
-      if let Some(index) = last {
-        let waited = self.sim.wait(index);
-        self.note(waited);
-        let each = started.elapsed().as_secs_f32() * 1000.0 / steps as f32;
-        self.step_ms = (each - self.step_ms).mul_add(0.1, self.step_ms);
+        self.sim.step();
       }
     }
-    self.sps = (steps as f32 / dt.max(1e-4) - self.sps).mul_add(0.05, self.sps);
-    self.fps = (1.0 / dt.max(1e-4) - self.fps).mul_add(0.05, self.fps);
+    self.pace.queued = pending + steps;
+    self.pace.sps = (finished as f32 / dt.max(1e-4) - self.pace.sps)
+      .mul_add(0.05, self.pace.sps);
+    self.pace.fps =
+      (1.0 / dt.max(1e-4) - self.pace.fps).mul_add(0.05, self.pace.fps);
 
     // The counters are u32 sums over particles and steps: drain them often.
-    self.stats_steps += steps;
-    if self.stats_steps >= 16 {
-      self.stats_steps = 0;
+    self.pace.stats_steps += steps;
+    if self.pace.stats_steps >= 16 {
+      self.pace.stats_steps = 0;
       self.sim.request_stats();
     }
     let polled = self.sim.poll_stats();
@@ -450,6 +520,7 @@ impl App {
     if next {
       let seed = self.sim.seed().wrapping_add(u32::from(!shift));
       self.sim.reset(seed);
+      self.drawn = None;
     }
     if walls {
       self.set_layout(self.layout + 1);
@@ -483,10 +554,10 @@ impl App {
       self.brush = (self.brush + 1.0).min(40.0);
     }
     if slower {
-      self.target_sps = (self.target_sps / 2.0).max(1.0);
+      self.pace.target_sps = (self.pace.target_sps / 2.0).max(1.0);
     }
     if faster {
-      self.target_sps = (self.target_sps * 2.0).min(4000.0);
+      self.pace.target_sps = (self.pace.target_sps * 2.0).min(4000.0);
     }
   }
 
@@ -602,7 +673,27 @@ impl App {
     let Some(target) = &self.target else {
       return;
     };
-    self.sim.render(&target.view, pixels[0], pixels[1]);
+    // Drawn again only if it would look different: after a step, though not
+    // more often than the eye needs, or when the view or the walls changed.
+    let changed = self.sim.walls.dirty()
+      || self
+        .drawn
+        .as_ref()
+        .is_none_or(|d| d.view != self.sim.view || d.size != pixels);
+    let step = self.sim.step_count();
+    let due = self
+      .drawn
+      .as_ref()
+      .is_none_or(|d| d.step != step && d.at.elapsed() >= MIN_WORLD_FRAME);
+    if changed || due {
+      self.sim.render(&target.view, pixels[0], pixels[1]);
+      self.drawn = Some(Drawn {
+        view: self.sim.view,
+        size: pixels,
+        step,
+        at: Instant::now(),
+      });
+    }
     let painter = ui.painter_at(rect);
     let uv =
       egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -613,9 +704,9 @@ impl App {
       "zoom={:.1}x  pop={:.0}  {:.1}/{:.0} steps/s  {:.0} fps  {}px{}",
       self.sim.view.zoom,
       stats.pop,
-      self.sps,
-      self.target_sps,
-      self.fps,
+      self.pace.sps,
+      self.pace.target_sps,
+      self.pace.fps,
       pixels[0].min(pixels[1]),
       if self.paused { "  PAUSED" } else { "" },
     );
@@ -658,9 +749,11 @@ impl App {
       }
       if ui.button("restart").clicked() {
         self.sim.reset(self.sim.seed());
+        self.drawn = None;
       }
       if ui.button("next world").clicked() {
         self.sim.reset(self.sim.seed().wrapping_add(1));
+        self.drawn = None;
       }
     });
     ui.label(format!(
@@ -688,12 +781,14 @@ impl App {
       ui.small(format!("listening on {}", self.socket.display()));
     }
     ui.add(
-      egui::Slider::new(&mut self.target_sps, 1.0..=4000.0)
+      egui::Slider::new(&mut self.pace.target_sps, 1.0..=4000.0)
         .logarithmic(true)
         .text("steps/s"),
     );
-    ui.add(egui::Slider::new(&mut self.budget_ms, 2.0..=60.0).text("ms/frame"))
-      .on_hover_text("simulation time per frame: more is faster but choppier");
+    ui.add(
+      egui::Slider::new(&mut self.pace.budget_ms, 2.0..=60.0).text("ms/frame"),
+    )
+    .on_hover_text("time per frame: more is faster but choppier");
     ui.separator();
 
     let s = self.sim.stats();
@@ -718,7 +813,7 @@ impl App {
       row("giving", format!("{:.0}%", s.givers * 100.0));
       row("biting", format!("{:.0}%", s.biters * 100.0));
       row("drawn to food", format!("{:+.2}", s.drawn));
-      row("ms / step", format!("{:.2}", self.step_ms));
+      row("ms / step", format!("{:.2}", self.pace.step_ms));
     });
     ui.separator();
 
@@ -803,14 +898,16 @@ impl App {
 
 impl eframe::App for App {
   fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-    let spare = MIN_FRAME.saturating_sub(self.last_frame.elapsed());
+    let spare = MIN_FRAME.saturating_sub(self.pace.last_frame.elapsed());
     if !spare.is_zero() {
       thread::sleep(spare);
     }
     let now = Instant::now();
-    let dt = (now - self.last_frame).as_secs_f32().min(0.1);
-    self.last_frame = now;
-    self.advance(dt);
+    let dt = (now - self.pace.last_frame).as_secs_f32();
+    self.pace.last_frame = now;
+    // eframe goes on calling this for a window it gets no frames for
+    let hidden = !mem::take(&mut self.pace.shown);
+    self.advance(dt, hidden);
     self.answer();
     if let Some(mut smoke) = self.smoke.take() {
       if smoke.tick(ctx, || self.rates()) {
@@ -823,6 +920,7 @@ impl eframe::App for App {
   }
 
   fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    self.pace.shown = true;
     self.keys(ui);
     if self.show_panel {
       egui::Panel::right("controls")

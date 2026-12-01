@@ -24,7 +24,7 @@
 use core::array;
 use std::sync::{
   Arc,
-  atomic::{AtomicU8, Ordering},
+  atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -306,6 +306,7 @@ struct Timers {
 }
 
 /// Camera and look.
+#[derive(Clone, Copy, PartialEq)]
 pub struct View {
   /// Centre of the view in cells.
   pub centre:     [f32; 2],
@@ -552,6 +553,9 @@ pub struct Sim {
   shape:      Shape,
   seed:       u32,
   step_count: u32,
+  /// Steps asked of the GPU since the start, and how many it has done.
+  asked:      u32,
+  done:       Arc<AtomicU32>,
   parity:     usize,
   filterable: bool,
 
@@ -1015,6 +1019,8 @@ impl Sim {
       shape,
       seed,
       step_count: 0,
+      asked: 0,
+      done: Arc::default(),
       parity: 0,
       filterable,
       params: Params::default(),
@@ -1288,6 +1294,11 @@ impl Sim {
       );
     }
     let index = self.queue.submit([encoder.finish()]);
+    let done = Arc::clone(&self.done);
+    self.queue.on_submitted_work_done(move || {
+      done.fetch_add(1, Ordering::Release);
+    });
+    self.asked = self.asked.wrapping_add(1);
     self.parity ^= 1;
     self.step_count += 1;
     self.sun_clock += f64::from(self.params.drift());
@@ -1349,6 +1360,12 @@ impl Sim {
     Ok(array::from_fn(|k| {
       (ticks[2 * k + 1].saturating_sub(ticks[2 * k]) as f64 * ms) as f32
     }))
+  }
+
+  /// How many of the steps asked for the GPU has yet to finish.
+  pub fn pending(&self) -> Result<u32> {
+    self.device.poll(wgpu::PollType::Poll)?;
+    Ok(self.asked.wrapping_sub(self.done.load(Ordering::Acquire)))
   }
 
   /// Blocks until the GPU has finished the given submission.
