@@ -290,6 +290,7 @@ impl Sim {
     self.queue.submit([encoder.finish()]);
     self.write_uniforms();
     self.flush_walls();
+    self.unordered();
     Ok(())
   }
 }

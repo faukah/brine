@@ -15,11 +15,13 @@
 
 // A newborn takes its slot: it signs in to its cell and leaves a snapshot marked as new, so that anyone still
 // holding on to the slot's last owner lets go, and whatever mail that one had coming is thrown away.
-fn settle(i: u32, p: P) {
+fn settle(i: u32, born: P) {
+  var p = born;
   let c = wrapCell(vec2i(floor(p.pos)));
   let ci = u32(c.y) * G + u32(c.x);
   let seat = atomicAdd(&occCur[ci], 1u);
   if (seat < KT) { tabCur[ci * KT + seat] = i; }
+  p.flags |= seat << SEAT;
   snapCur[i] = vec4f(p.pos, p.energy, p.hue + 2.0);
   for (var k = 0u; k < 4u; k++) { atomicStore(&mail[i * 4u + k], 0); }
   ps[i] = p;

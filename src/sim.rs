@@ -1,6 +1,6 @@
 //! The simulation on the GPU: buffers, pipelines, one step, one frame.
 //!
-//! A step is three compute passes over shared buffers:
+//! A step is four compute passes over shared buffers:
 //!
 //! 1. `particle.wgsl`: every live particle reads the field and its neighbours,
 //!    runs its own recurrent net, eats, excretes, writes, holds on, shares,
@@ -9,6 +9,8 @@
 //!    becomes its mutated child.
 //! 3. `field.wgsl`: the field takes the deltas, diffuses, decays and gets its
 //!    light.
+//! 4. `order.wgsl`: the slots are put in the order of the cells their particles
+//!    are in, which is the order the next step takes them in.
 //!
 //! The field is one `rgba32float` array texture, four channels to a layer,
 //! ping-ponged with a second one; `parity` says which is current.
@@ -151,7 +153,7 @@ pub fn device_descriptor(
       max_storage_buffer_binding_size: need.max(128 << 20),
       max_buffer_size: need.max(256 << 20),
       max_texture_dimension_2d: 8192,
-      // The particle pass alone binds fifteen.
+      // The particle pass alone binds sixteen.
       max_storage_buffers_per_shader_stage: 16,
       ..wgpu::Limits::default()
     },
@@ -274,7 +276,21 @@ impl Stats {
 }
 
 /// The compute passes of a step, in order.
-pub const PASSES: [&str; 3] = ["particles", "birth", "field"];
+pub const PASSES: [&str; 4] = ["particles", "birth", "field", "order"];
+
+/// The entry points of `order.wgsl`, in the order they run.
+const ORDERING: [&str; 6] = [
+  "tiles",
+  "blocks",
+  "scanBlocks",
+  "scanTiles",
+  "scanCells",
+  "place",
+];
+/// Side of a tile in cells and tiles to a block; `TILE` and `BLOCK` in the
+/// shaders.
+const TILE: u32 = 8;
+const BLOCK: u32 = 64;
 
 /// GPU timestamps around each pass of the last step.
 struct Timers {
@@ -553,6 +569,10 @@ pub struct Sim {
   delta_buf:   wgpu::Buffer,
   /// Per cell, a particle there that is ready to split.
   ready_buf:   wgpu::Buffer,
+  /// The slots in the order the next step takes them in.
+  order_buf:   wgpu::Buffer,
+  /// How many dead slots the ordering has placed.
+  tail_buf:    wgpu::Buffer,
   occ:         [wgpu::Buffer; 2],
   mail_buf:    wgpu::Buffer,
   walls_tex:   wgpu::Texture,
@@ -570,6 +590,7 @@ pub struct Sim {
   pipe_birth:      wgpu::ComputePipeline,
   pipe_init:       wgpu::ComputePipeline,
   pipe_field:      wgpu::ComputePipeline,
+  pipe_order:      [wgpu::ComputePipeline; ORDERING.len()],
   pipe_background: wgpu::RenderPipeline,
   pipe_points:     wgpu::RenderPipeline,
 
@@ -577,6 +598,7 @@ pub struct Sim {
   bg_particles: [wgpu::BindGroup; 2],
   bg_birth:     [wgpu::BindGroup; 2],
   bg_field:     [wgpu::BindGroup; 2],
+  bg_order:     [wgpu::BindGroup; 2],
   bg_view:      [wgpu::BindGroup; 2],
   bg_points:    wgpu::BindGroup,
   /// Depth buffer for [`Self::render`] and the size it was made for.
@@ -635,6 +657,15 @@ impl Sim {
     let delta_buf =
       buffer("delta", cells * u64::from(channels) * 4, storage | copy_dst);
     let ready_buf = buffer("ready", cells * 4, storage | copy_dst);
+    let tiles = u64::from(g / TILE).pow(2);
+    let order_buf = buffer("order", u64::from(n) * 4, storage | copy_dst);
+    let start_buf = buffer("starts", cells * 4, storage);
+    let sums_buf = buffer(
+      "sums",
+      (tiles + tiles.div_ceil(u64::from(BLOCK))) * 4,
+      storage,
+    );
+    let tail_buf = buffer("tail", 4, storage | copy_dst);
     let occ = [0, 1].map(|_| buffer("occupancy", cells * 4, kept));
     let table = [0, 1].map(|_| buffer("table", cells * TABLE_SLOTS * 4, kept));
     let snap =
@@ -737,6 +768,7 @@ impl Sim {
       module("particles", include_str!("shaders/particle.wgsl"));
     let mod_birth = module("birth", include_str!("shaders/birth.wgsl"));
     let mod_field = module("field", include_str!("shaders/field.wgsl"));
+    let mod_order = module("order", include_str!("shaders/order.wgsl"));
     let mod_render = module("render", include_str!("shaders/render.wgsl"));
 
     let compute = wgpu::ShaderStages::COMPUTE;
@@ -758,6 +790,15 @@ impl Sim {
       Slot::ReadOnly,
       Slot::Storage,
       Slot::ReadOnly,
+      Slot::Storage,
+      Slot::Storage,
+      Slot::ReadOnly,
+    ]);
+    let lay_order = layout(device, "order", compute, &[
+      Slot::ReadOnly,
+      Slot::ReadOnly,
+      Slot::Storage,
+      Slot::Storage,
       Slot::Storage,
       Slot::Storage,
     ]);
@@ -808,6 +849,9 @@ impl Sim {
       compute_pipeline(device, "init", &lay_birth, &mod_birth, "init");
     let pipe_field =
       compute_pipeline(device, "field", &lay_field, &mod_field, "main");
+    let pipe_order = ORDERING.map(|entry| {
+      compute_pipeline(device, "order", &lay_order, &mod_order, entry)
+    });
 
     let render_layout =
       device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -903,7 +947,18 @@ impl Sim {
       r.push(snap[p].as_entire_binding());
       r.push(snap[1 - p].as_entire_binding());
       r.push(mail_buf.as_entire_binding());
+      r.push(order_buf.as_entire_binding());
       bind(device, "particles", &lay_particles, r)
+    });
+    let bg_order = [0_usize, 1].map(|p| {
+      bind(device, "order", &lay_order, vec![
+        state.as_entire_binding(),
+        occ[1 - p].as_entire_binding(),
+        start_buf.as_entire_binding(),
+        sums_buf.as_entire_binding(),
+        order_buf.as_entire_binding(),
+        tail_buf.as_entire_binding(),
+      ])
     });
     let bg_birth = [0_usize, 1].map(|p| {
       bind(device, "birth", &lay_birth, vec![
@@ -980,6 +1035,8 @@ impl Sim {
       stats_read,
       delta_buf,
       ready_buf,
+      order_buf,
+      tail_buf,
       occ,
       mail_buf,
       walls_tex,
@@ -995,12 +1052,14 @@ impl Sim {
       pipe_birth,
       pipe_init,
       pipe_field,
+      pipe_order,
       pipe_background,
       pipe_points,
       depth: None,
       bg_particles,
       bg_birth,
       bg_field,
+      bg_order,
       bg_view,
       bg_points,
       timers: None,
@@ -1124,6 +1183,16 @@ impl Sim {
     );
   }
 
+  /// Has the next step take the particles slot by slot. It leaves them in
+  /// the order of their cells for the steps after it, but a world that was
+  /// just made or loaded has no such order yet.
+  fn unordered(&self) {
+    let slots: Vec<u32> = (0..self.shape.n).collect();
+    self
+      .queue
+      .write_buffer(&self.order_buf, 0, bytemuck::cast_slice(&slots));
+  }
+
   /// Starts a fresh world from `seed`, keeping walls, view and parameters.
   pub fn reset(&mut self, seed: u32) {
     self.seed = seed;
@@ -1134,6 +1203,7 @@ impl Sim {
     self.physics = Physics::new(self.shape, seed);
     self.write_uniforms();
     self.flush_walls();
+    self.unordered();
     let mut encoder = self
       .device
       .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1166,14 +1236,26 @@ impl Sim {
       .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     encoder.clear_buffer(&self.occ[1 - p], 0, None);
     encoder.clear_buffer(&self.ready_buf, 0, None);
+    encoder.clear_buffer(&self.tail_buf, 0, None);
     let slots = self.shape.n.div_ceil(64);
     let cells = self.shape.grid / 8;
-    let passes = [
-      (&self.pipe_particles, &self.bg_particles[p], [slots, 1]),
-      (&self.pipe_birth, &self.bg_birth[p], [slots, 1]),
-      (&self.pipe_field, &self.bg_field[p], [cells, cells]),
+    let tiles = (self.shape.grid / TILE).pow(2).div_ceil(64);
+    let blocks = (self.shape.grid / TILE).pow(2).div_ceil(BLOCK).div_ceil(64);
+    // What each pass runs: pipelines on one set of bindings, each over so
+    // many workgroups.
+    let particles = [(&self.pipe_particles, [slots, 1])];
+    let birth = [(&self.pipe_birth, [slots, 1])];
+    let field = [(&self.pipe_field, [cells, cells])];
+    let counts = [tiles, blocks, 1, blocks, tiles, slots];
+    let order: [_; ORDERING.len()] =
+      array::from_fn(|k| (&self.pipe_order[k], [counts[k], 1]));
+    let passes: [(&wgpu::BindGroup, &[_]); PASSES.len()] = [
+      (&self.bg_particles[p], &particles),
+      (&self.bg_birth[p], &birth),
+      (&self.bg_field[p], &field),
+      (&self.bg_order[p], &order),
     ];
-    for (k, (pipeline, group, [x, y])) in (0..).zip(passes) {
+    for (k, (group, runs)) in (0..).zip(passes) {
       let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label:            Some(PASSES[k as usize]),
         timestamp_writes: self.timers.as_ref().map(|timers| {
@@ -1184,9 +1266,11 @@ impl Sim {
           }
         }),
       });
-      pass.set_pipeline(pipeline);
       pass.set_bind_group(0, group, &[]);
-      pass.dispatch_workgroups(x, y, 1);
+      for &(pipeline, [x, y]) in runs {
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(x, y, 1);
+      }
     }
     if let Some(timers) = &self.timers {
       encoder.resolve_query_set(&timers.set, 0..STAMPS, &timers.resolve, 0);
@@ -1242,7 +1326,7 @@ impl Sim {
 
   /// Blocks until the last step is done and says how many milliseconds the
   /// GPU spent in each of its [`PASSES`]. Needs [`Self::time_passes`].
-  pub fn pass_ms(&self) -> Result<[f32; 3]> {
+  pub fn pass_ms(&self) -> Result<[f32; PASSES.len()]> {
     let Some(timers) = &self.timers else {
       bail!("the passes are not being timed");
     };

@@ -27,6 +27,9 @@ const K_SUN: u32 = 256u; // most suns there can be; u.suns of them shine
 const SCALE: f32 = 65536.0;
 const PATCH: f32 = 32.0;   // size of a founding colony, in cells; G is a multiple of it
 const AIM: f32 = 3.0;       // how far ahead of or behind itself a particle can write, in cells
+const TILE: u32 = 8u;       // side of the squares of cells the particles are taken in, one after the other
+const BLOCK: u32 = 64u;     // tiles counted up together
+const SEAT: u32 = 8u;       // the bit of a particle's flags from which its seat in its cell is kept
 
 struct U {
   step: u32, seed: u32, mode: u32, pad: u32,
@@ -52,6 +55,8 @@ struct P {
   h: u32, hue: f32, range: f32, heading: f32,
   bond: vec4u, // who it holds on to, as slot + 1; 0 is an empty hand
 }
+// flags: 1 alive, 2 ready to split, 4 its bite landed this step; from bit SEAT up, which seat it took among those
+// that signed in to its cell this step.
 // e: what taking in each channel is worth. v: which way each channel pulls. s: how loud this one is on each
 // signal channel, signal q in s[q / 4][q % 4]. a.xy: to which side of itself one that drifts leaves its signals,
 // and how far, as a share of u.aim.

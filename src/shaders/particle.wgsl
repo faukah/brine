@@ -20,6 +20,7 @@
 @group(0) @binding(16) var<storage, read> snapPrev: array<vec4f>; // pos, energy (below zero: dead), hue (+2: born last step)
 @group(0) @binding(17) var<storage, read_write> snapCur: array<vec4f>;
 @group(0) @binding(18) var<storage, read_write> mail: array<atomic<i32>>; // per particle: tug x, tug y, energy, tugs
+@group(0) @binding(19) var<storage, read> order: array<u32>; // the slots, in the order of their particles' cells
 
 const GRASP: f32 = 1.5; // how far a particle can reach to hold or bite, in cells
 const BODY: f32 = 0.6;  // how far apart two that touch sit, and how long a bond at rest is
@@ -98,8 +99,9 @@ fn post(j: u32, slot: u32, v: f32) {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let i = gid.x;
-  if (i >= N) { return; }
+  if (gid.x >= N) { return; }
+  // cell by cell, not slot by slot: see order.wgsl
+  let i = order[gid.x];
   var p = ps[i];
   if ((p.flags & 1u) == 0u) {
     snapCur[i] = vec4f(0.0, 0.0, -1.0, 0.0);
@@ -439,6 +441,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // sign in to the cell, so the neighbours find this one next step
     let seat = atomicAdd(&occCur[at], 1u);
     if (seat < KT) { tabCur[at * KT + seat] = i; }
+    p.flags |= seat << SEAT;
     snapCur[i] = vec4f(p.pos, p.energy, p.hue);
     // tell the cell there is a parent here for whoever dies nearby
     if ((p.flags & 2u) != 0u) { atomicStore(&ready[at], i + 1u); }
