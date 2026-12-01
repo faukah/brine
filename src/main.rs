@@ -13,12 +13,16 @@
 
 mod app;
 mod control;
+mod engine;
 mod headless;
 mod params;
 mod rng;
+mod serve;
 mod shot;
 mod sim;
 mod walls;
+mod watch;
+mod wire;
 
 use std::path::PathBuf;
 
@@ -138,6 +142,10 @@ const WORLDS: [World; 4] = [
 /// Particles with their own mutating neural nets, living on a shared field.
 #[derive(Parse)]
 #[pound(name = "brine")]
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "each is a switch on the command line"
+)]
 pub struct Args {
   /// Which world to run: sea (1M particles that do not steer, pushed around
   /// by the field, in heaps around a few wide suns with dust between), brains
@@ -246,10 +254,36 @@ pub struct Args {
   #[pound(long)]
   ask: Option<String>,
 
-  /// Socket a window listens on and --ask talks to, instead of brine.sock
-  /// in the runtime directory.
+  /// Socket a window or a server listens on and --ask talks to, instead of
+  /// brine.sock in the runtime directory.
   #[pound(long)]
   socket: Option<PathBuf>,
+
+  /// Which GPU to use, counted from 0 in the order the system lists them,
+  /// instead of the fastest.
+  #[pound(long)]
+  gpu: Option<usize>,
+
+  /// Run without a window, for windows elsewhere to watch: step the world
+  /// until killed and listen on --socket.
+  #[pound(long)]
+  serve: bool,
+
+  /// Open a window on a world that a brine --serve steps, instead of on one
+  /// stepped here: the path of its socket, or the machine it runs on as ssh
+  /// reaches it. What the window gets is where the particles are, and it
+  /// draws them itself.
+  #[pound(long)]
+  watch: Option<String>,
+
+  /// How brine is called on the machine --watch names.
+  #[pound(long, default = "brine")]
+  remote: String,
+
+  /// Join standard input and output to a server's socket; what --watch runs
+  /// on the machine it names.
+  #[pound(long)]
+  pipe: bool,
 }
 
 impl Args {
@@ -324,6 +358,12 @@ fn main() -> Result<()> {
   if let Some(line) = &args.ask {
     println!("{}", control::ask(&args.socket(), line)?);
     return Ok(());
+  }
+  if args.pipe {
+    return control::pipe(&args.socket());
+  }
+  if args.serve {
+    return serve::run(&args);
   }
   match args.headless {
     Some(steps) => headless::run(&args, steps),

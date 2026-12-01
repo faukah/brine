@@ -13,15 +13,18 @@ use std::{
 };
 
 use eframe::{egui, egui_wgpu, wgpu};
-use misstep::{OptionExt as _, Report, Result, bail, ensure};
+use misstep::{OptionExt as _, Report, Result, bail};
 
 use crate::{
   Args,
   control,
+  engine::Engine,
+  headless,
   params::SPECS,
-  shot::{self, Camera, FORMAT},
+  shot::{self, FORMAT},
   sim::{self, Sim},
   walls::Layout,
+  watch::Watch,
 };
 
 /// What the control socket understands. Paths are the window's own and may
@@ -147,7 +150,7 @@ struct Pace {
 struct App {
   gpu:     egui_wgpu::RenderState,
   adapter: String,
-  sim:     Sim,
+  engine:  Engine,
   target:  Option<Target>,
 
   paused: bool,
@@ -178,33 +181,51 @@ impl App {
       .wgpu_render_state
       .clone()
       .context("eframe did not start its wgpu renderer")?;
-    let shape = args.shape()?;
-    sim::check_adapter(&gpu.adapter, shape)?;
-    let mut sim = Sim::new(&gpu.device, &gpu.queue, shape, args.seed, FORMAT)?;
-    args.apply(&mut sim)?;
+    let info = gpu.adapter.get_info();
+    let here = format!("{} ({:?})", info.name, info.backend);
+    let socket = args.socket();
+    let wake = cc.egui_ctx.clone();
+    let mut control = None;
+    let mut error = None;
+    let mut pace = (false, 1000.0);
+    let (engine, adapter) = if let Some(target) = &args.watch {
+      let line = control::reach(target, &args.remote, args.socket.as_deref())?;
+      let mut watch =
+        Watch::connect(line, &gpu.device, &gpu.queue, FORMAT, move || {
+          wake.request_repaint();
+        })?;
+      watch.view.paper = args.paper;
+      watch.view.motion = args.motion;
+      pace = watch.pace();
+      let adapter = format!("{here}, watching {target}: {}", watch.adapter());
+      (Engine::There(Box::new(watch)), adapter)
+    } else {
+      let shape = args.shape()?;
+      sim::check_adapter(&gpu.adapter, shape)?;
+      let mut sim =
+        Sim::new(&gpu.device, &gpu.queue, shape, args.seed, FORMAT)?;
+      args.apply(&mut sim)?;
+      match control::listen(&socket, move || wake.request_repaint()) {
+        Ok(incoming) => control = Some(incoming),
+        Err(report) => error = Some(format!("{report:#}")),
+      }
+      (Engine::Here(Box::new(sim)), here)
+    };
     let layout = args
       .layout
       .as_deref()
       .and_then(Layout::parse)
       .and_then(|l| Layout::ALL.iter().position(|&a| a == l))
       .unwrap_or(0);
-    let info = gpu.adapter.get_info();
-    let socket = args.socket();
-    let wake = cc.egui_ctx.clone();
-    let (control, error) =
-      match control::listen(&socket, move || wake.request_repaint()) {
-        Ok(incoming) => (Some(incoming), None),
-        Err(report) => (None, Some(format!("{report:#}"))),
-      };
     Ok(Self {
-      adapter: format!("{} ({:?})", info.name, info.backend),
-      glow: sim.view.field_gain,
+      adapter,
+      glow: engine.looks().field_gain,
       gpu,
-      sim,
+      engine,
       target: None,
-      paused: false,
+      paused: pace.0,
       pace: Pace {
-        target_sps:  1000.0,
+        target_sps:  pace.1,
         budget_ms:   32.0,
         owed:        0.0,
         step_ms:     8.0,
@@ -253,12 +274,16 @@ impl App {
     };
     let requests: Vec<control::Request> = control.try_iter().collect();
     for request in requests {
+      // Nobody watches a window: a connection that asks to is dropped.
+      let control::Request::Line { line, answer } = request else {
+        continue;
+      };
       let text = self
-        .obey(&request.line)
+        .obey(&line)
         .unwrap_or_else(|report| format!("error: {report:#}"));
       // Whoever asked may have hung up since, and then nobody is left to
       // tell.
-      drop(request.answer.send(text));
+      drop(answer.send(text));
     }
   }
 
@@ -266,61 +291,38 @@ impl App {
   /// it.
   fn obey(&mut self, line: &str) -> Result<String> {
     let words: Vec<&str> = line.split_whitespace().collect();
+    let Engine::Here(sim) = &mut self.engine else {
+      bail!("this window only watches a world; ask the server that steps it");
+    };
     match words.as_slice() {
       [] | ["help"] => Ok(COMMANDS.to_owned()),
       ["stats"] => {
         Ok(format!(
           "step {}  {}  {:.0} steps/s{}",
-          self.sim.step_count(),
-          self.sim.stats().line(),
+          sim.step_count(),
+          sim.stats().line(),
           self.pace.sps,
           if self.paused { "  paused" } else { "" },
         ))
       },
       ["view"] => {
-        let view = &self.sim.view;
+        let view = &sim.view;
         Ok(format!(
           "centre {:.1} {:.1}  zoom {:.2}  world {} cells",
           view.centre[0],
           view.centre[1],
           view.zoom,
-          self.sim.g(),
+          sim.g(),
         ))
       },
       ["look", x, y, zoom] => {
-        self.sim.view.centre = [x.parse()?, y.parse()?];
-        self.sim.view.zoom = zoom.parse::<f32>()?.clamp(1.0, 64.0);
+        sim.view.centre = [x.parse()?, y.parse()?];
+        sim.view.zoom = zoom.parse::<f32>()?.clamp(1.0, 64.0);
         Ok("ok".to_owned())
       },
-      ["shot", path, place @ ..] => self.shoot(Path::new(path), place),
-      ["get", names @ ..] => {
-        let wanted = SPECS
-          .iter()
-          .zip(&self.sim.params.0)
-          .filter(|(spec, _)| names.is_empty() || names.contains(&spec.name))
-          .map(|(spec, value)| format!("{}={value}", spec.name));
-        Ok(wanted.collect::<Vec<_>>().join("\n"))
-      },
-      ["set", pairs @ ..] if !pairs.is_empty() => {
-        for pair in pairs {
-          let (name, value) = pair
-            .split_once('=')
-            .with_context(|| format!("set wants name=value, got {pair:?}"))?;
-          ensure!(
-            self.sim.params.set(name, value.parse()?),
-            "unknown parameter {name:?}"
-          );
-        }
-        Ok("ok".to_owned())
-      },
-      ["save", path] => {
-        self.sim.save(Path::new(path))?;
-        Ok(format!("saved {path}"))
-      },
-      ["load", path] => {
-        self.sim.load(Path::new(path))?;
-        self.drawn = None;
-        Ok(format!("loaded {path}"))
+      ["shot", path, place @ ..] => {
+        let gpu = &self.gpu;
+        shot::command(&gpu.device, &gpu.queue, sim, Path::new(path), place)
       },
       ["pause"] => {
         self.paused = true;
@@ -330,56 +332,27 @@ impl App {
         self.paused = false;
         Ok("running".to_owned())
       },
-      _ => bail!("unknown command {line:?}; help lists them"),
-    }
-  }
-
-  /// Writes a square frame to `path`: of the whole world, of what the window
-  /// shows, or of a place given as centre and zoom. A leading number is the
-  /// side in pixels.
-  fn shoot(&mut self, path: &Path, place: &[&str]) -> Result<String> {
-    let (size, place) = match place.split_first() {
-      Some((first, rest)) if first.parse::<u32>().is_ok() => {
-        (first.parse::<u32>()?, rest)
+      _ => {
+        if words.first() == Some(&"load") {
+          self.drawn = None;
+        }
+        control::tune(sim, &words)
+          .unwrap_or_else(|| bail!("unknown command {line:?}; help lists them"))
       },
-      _ => (2048, place),
-    };
-    ensure!(
-      (64..=8192).contains(&size),
-      "a frame is 64 to 8192 pixels wide"
-    );
-    let half = self.sim.g() as f32 / 2.0;
-    let (centre, zoom): ([f32; 2], f32) = match place {
-      [] => ([half, half], 1.0),
-      ["view"] => (self.sim.view.centre, self.sim.view.zoom),
-      [x, y, zoom] => ([x.parse()?, y.parse()?], zoom.parse()?),
-      _ => bail!("shot wants: path [size] [view | x y zoom]"),
-    };
-    let camera = Camera::new(&self.gpu.device, size);
-    let seen = (self.sim.view.centre, self.sim.view.zoom);
-    (self.sim.view.centre, self.sim.view.zoom) = (centre, zoom);
-    let shot =
-      camera.shoot(&self.gpu.device, &self.gpu.queue, &mut self.sim, path);
-    (self.sim.view.centre, self.sim.view.zoom) = seen;
-    shot?;
-    Ok(format!(
-      "wrote {}  centre {:.1} {:.1}  zoom {zoom:.2}",
-      path.display(),
-      centre[0],
-      centre[1],
-    ))
+    }
   }
 
   /// One line on how fast the window is running.
   fn rates(&self) -> String {
     format!(
-      "{}: {:.0} steps/s  {:.0} fps  {:.2} ms/step  pop {:.0}  step {}{}",
+      "{}: {:.0} steps/s  {:.0} fps  {:.2} ms/step  pop {:.0}  step {}{}{}",
       self.adapter,
       self.pace.sps,
       self.pace.fps,
       self.pace.step_ms,
-      self.sim.stats().pop,
-      self.sim.step_count(),
+      self.engine.stats().pop,
+      self.engine.step_count(),
+      self.engine.link(),
       self
         .error
         .as_ref()
@@ -387,83 +360,100 @@ impl App {
     )
   }
 
+  /// Has the world go on: steps it if it is stepped here, and otherwise
+  /// takes in what its server sent and tells it what changed here. `dt` is
+  /// the time since the last frame in seconds.
+  fn advance(&mut self, dt: f32, hidden: bool) {
+    let done = match &mut self.engine {
+      Engine::Here(sim) => {
+        Self::step(sim, &mut self.pace, self.paused, dt, hidden)
+      },
+      Engine::There(watch) => {
+        let mut pace = (self.paused, self.pace.target_sps);
+        let size = self.target.as_ref().map(|target| target.size);
+        let synced = watch.sync(&mut pace, size);
+        (self.paused, self.pace.target_sps) = pace;
+        self.pace.sps = watch.sps();
+        self.pace.step_ms = 1000.0 / watch.sps().max(1.0);
+        if let Some(note) = watch.note.take() {
+          self.notice = Some(note);
+        }
+        synced
+      },
+    };
+    self.note(done);
+    self.pace.fps =
+      (1.0 / dt.max(1e-4) - self.pace.fps).mul_add(0.05, self.pace.fps);
+  }
+
   /// Queues the steps of this frame and does not wait for them: the GPU
   /// works through them while the frame is built, and showing the frame
-  /// waits for them anyway. `dt` is the time since the last frame in seconds.
+  /// waits for them anyway.
   ///
   /// A window out of sight gets no frames, and this is then called only a
   /// few times a second. So `hidden` queues what the GPU gets through
   /// between two calls, found by trial: more after a call that finds it
   /// idle, less after one that finds it behind.
-  fn advance(&mut self, dt: f32, hidden: bool) {
-    let pending = match self.sim.pending() {
-      Ok(pending) => pending,
-      Err(report) => {
-        self.note::<()>(Err(report));
-        0
-      },
-    };
-    let finished = self.pace.queued.saturating_sub(pending);
+  fn step(
+    sim: &mut Sim,
+    pace: &mut Pace,
+    paused: bool,
+    dt: f32,
+    hidden: bool,
+  ) -> Result<()> {
+    let pending = sim.pending()?;
+    let finished = pace.queued.saturating_sub(pending);
     // A frame that held as many steps as the budget allows took as long as
     // they did, and the drawing: that is what a step costs here.
-    if finished > 0 && self.pace.capped && !hidden {
+    if finished > 0 && pace.capped && !hidden {
       let each = dt * 1000.0 / finished as f32;
-      self.pace.step_ms =
-        (each - self.pace.step_ms).mul_add(0.1, self.pace.step_ms);
+      pace.step_ms = (each - pace.step_ms).mul_add(0.1, pace.step_ms);
     }
     if hidden && pending > 0 {
-      self.pace.batch *= 0.9;
-    } else if hidden && self.pace.capped {
-      self.pace.batch = self.pace.batch.mul_add(1.2, 1.0);
+      pace.batch *= 0.9;
+    } else if hidden && pace.capped {
+      pace.batch = pace.batch.mul_add(1.2, 1.0);
     }
-    self.pace.batch = self.pace.batch.clamp(1.0, 1024.0);
+    pace.batch = pace.batch.clamp(1.0, 1024.0);
     let mut steps = 0_u32;
-    self.pace.capped = false;
-    if !self.paused {
+    pace.capped = false;
+    if !paused {
       let most = if hidden {
-        self.pace.batch
+        pace.batch
       } else {
-        (self.pace.budget_ms / self.pace.step_ms).clamp(1.0, 512.0)
+        (pace.budget_ms / pace.step_ms).clamp(1.0, 512.0)
       };
-      self.pace.owed = self
-        .pace
-        .target_sps
-        .mul_add(dt.min(0.1), self.pace.owed)
-        .min(most);
+      pace.owed = pace.target_sps.mul_add(dt.min(0.1), pace.owed).min(most);
       // Where showing a frame does not wait for the GPU, steps would pile
       // up: never more than two frames' worth.
       let room = (2 * most.ceil() as u32).saturating_sub(pending);
-      steps = (self.pace.owed as u32).min(room);
-      self.pace.capped = steps as f32 > most - 1.0;
-      self.pace.owed -= steps as f32;
+      steps = (pace.owed as u32).min(room);
+      pace.capped = steps as f32 > most - 1.0;
+      pace.owed -= steps as f32;
       for _ in 0..steps {
-        self.sim.step();
+        sim.step();
       }
     }
-    self.pace.queued = pending + steps;
-    self.pace.sps = (finished as f32 / dt.max(1e-4) - self.pace.sps)
-      .mul_add(0.05, self.pace.sps);
-    self.pace.fps =
-      (1.0 / dt.max(1e-4) - self.pace.fps).mul_add(0.05, self.pace.fps);
+    pace.queued = pending + steps;
+    pace.sps =
+      (finished as f32 / dt.max(1e-4) - pace.sps).mul_add(0.05, pace.sps);
 
     // The counters are u32 sums over particles and steps: drain them often.
-    self.pace.stats_steps += steps;
-    if self.pace.stats_steps >= 16 {
-      self.pace.stats_steps = 0;
-      self.sim.request_stats();
+    pace.stats_steps += steps;
+    if pace.stats_steps >= 16 {
+      pace.stats_steps = 0;
+      sim.request_stats();
     }
-    let polled = self.sim.poll_stats();
-    self.note(polled);
+    sim.poll_stats()
   }
 
   fn set_layout(&mut self, index: usize) {
     self.layout = index % Layout::ALL.len();
-    let seed = self.sim.seed();
-    self.sim.walls.layout(Layout::ALL[self.layout], seed);
+    self.engine.layout(self.layout);
   }
 
   fn toggle_glow(&mut self) {
-    let view = &mut self.sim.view;
+    let view = self.engine.view();
     if view.field_gain > 0.0 {
       self.glow = view.field_gain;
       view.field_gain = 0.0;
@@ -518,15 +508,15 @@ impl App {
       self.paused = !self.paused;
     }
     if next {
-      let seed = self.sim.seed().wrapping_add(u32::from(!shift));
-      self.sim.reset(seed);
+      let seed = self.engine.seed().wrapping_add(u32::from(!shift));
+      self.engine.reset(seed);
       self.drawn = None;
     }
     if walls {
       self.set_layout(self.layout + 1);
     }
     if clear {
-      self.sim.walls.clear();
+      self.engine.clear_walls();
       self.layout = 0;
     }
     if glow {
@@ -538,12 +528,9 @@ impl App {
     if legend || slash {
       self.show_legend = !self.show_legend;
     }
-    if paper {
-      self.sim.view.paper = !self.sim.view.paper;
-    }
-    if motion {
-      self.sim.view.motion = !self.sim.view.motion;
-    }
+    let view = self.engine.view();
+    view.paper ^= paper;
+    view.motion ^= motion;
     if zero {
       self.reset_view();
     }
@@ -562,9 +549,10 @@ impl App {
   }
 
   fn reset_view(&mut self) {
-    let half = self.sim.g() as f32 / 2.0;
-    self.sim.view.centre = [half, half];
-    self.sim.view.zoom = 1.0;
+    let half = self.engine.g() as f32 / 2.0;
+    let view = self.engine.view();
+    view.centre = [half, half];
+    view.zoom = 1.0;
   }
 
   /// Makes sure the offscreen target matches the panel's size in pixels.
@@ -615,10 +603,10 @@ impl App {
     let ppp = ui.pixels_per_point();
     let size =
       [rect.width(), rect.height()].map(|v| (v * ppp).round().max(1.0));
-    let g = self.sim.g() as f32;
+    let g = self.engine.g() as f32;
     // Screen pixels per cell, and a point on screen in cells.
-    let ppc = size[0].min(size[1]) / g * self.sim.view.zoom;
-    let centre = self.sim.view.centre;
+    let ppc = size[0].min(size[1]) / g * self.engine.looks().zoom;
+    let centre = self.engine.looks().centre;
     let to_world = |pos: egui::Pos2| {
       let d = (pos - rect.center()) * ppp / ppc;
       [centre[0] + d.x, centre[1] + d.y]
@@ -636,7 +624,7 @@ impl App {
       let factor = pinch * (scroll * 0.004).exp();
       if (factor - 1.0).abs() > 1e-4 {
         let before = to_world(pos);
-        let view = &mut self.sim.view;
+        let view = self.engine.view();
         let zoom = (view.zoom * factor).clamp(1.0, 64.0);
         // Keep the cell under the pointer where it is.
         let keep = 1.0 - view.zoom / zoom;
@@ -651,10 +639,12 @@ impl App {
       || response.dragged_by(egui::PointerButton::Middle)
     {
       let d = response.drag_delta() * ppp / ppc;
-      self.sim.view.centre[0] -= d.x;
-      self.sim.view.centre[1] -= d.y;
+      let view = self.engine.view();
+      view.centre[0] -= d.x;
+      view.centre[1] -= d.y;
     }
-    self.sim.view.centre = self.sim.view.centre.map(|c| c.rem_euclid(g));
+    let view = self.engine.view();
+    view.centre = view.centre.map(|c| c.rem_euclid(g));
 
     let painting = primary && response.is_pointer_button_down_on();
     match response.interact_pointer_pos().filter(|_| painting) {
@@ -662,7 +652,7 @@ impl App {
         let here = to_world(pos);
         let from = self.last_paint.unwrap_or(here);
         let value = if shift { 0 } else { 255 };
-        self.sim.walls.stroke(from, here, self.brush, value);
+        self.engine.stroke(from, here, self.brush, value);
         self.last_paint = Some(here);
       },
       None => self.last_paint = None,
@@ -675,20 +665,21 @@ impl App {
     };
     // Drawn again only if it would look different: after a step, though not
     // more often than the eye needs, or when the view or the walls changed.
-    let changed = self.sim.walls.dirty()
+    let view = self.engine.looks();
+    let changed = self.engine.walls_dirty()
       || self
         .drawn
         .as_ref()
-        .is_none_or(|d| d.view != self.sim.view || d.size != pixels);
-    let step = self.sim.step_count();
+        .is_none_or(|d| d.view != view || d.size != pixels);
+    let step = self.engine.moment();
     let due = self
       .drawn
       .as_ref()
       .is_none_or(|d| d.step != step && d.at.elapsed() >= MIN_WORLD_FRAME);
     if changed || due {
-      self.sim.render(&target.view, pixels[0], pixels[1]);
+      self.engine.render(&target.view, pixels[0], pixels[1]);
       self.drawn = Some(Drawn {
-        view: self.sim.view,
+        view,
         size: pixels,
         step,
         at: Instant::now(),
@@ -699,15 +690,16 @@ impl App {
       egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     painter.image(target.id, rect, uv, egui::Color32::WHITE);
 
-    let stats = self.sim.stats();
+    let stats = self.engine.stats();
     let hud = format!(
-      "zoom={:.1}x  pop={:.0}  {:.1}/{:.0} steps/s  {:.0} fps  {}px{}",
-      self.sim.view.zoom,
+      "zoom={:.1}x  pop={:.0}  {:.1}/{:.0} steps/s  {:.0} fps  {}px{}{}",
+      view.zoom,
       stats.pop,
       self.pace.sps,
       self.pace.target_sps,
       self.pace.fps,
       pixels[0].min(pixels[1]),
+      self.engine.link(),
       if self.paused { "  PAUSED" } else { "" },
     );
     let at = rect.left_top() + egui::vec2(10.0, 8.0);
@@ -728,7 +720,7 @@ impl App {
   fn controls(&mut self, ui: &mut egui::Ui) {
     ui.heading("brine");
     ui.small(&self.adapter);
-    let shape = self.sim.shape();
+    let shape = self.engine.shape();
     ui.small(format!(
       "{} particles, up to {} weights each ({} MiB), {}² × {} field",
       shape.n,
@@ -747,31 +739,39 @@ impl App {
       if ui.button(label).clicked() {
         self.paused = !self.paused;
       }
+      let seed = self.engine.seed();
       if ui.button("restart").clicked() {
-        self.sim.reset(self.sim.seed());
+        self.engine.reset(seed);
         self.drawn = None;
       }
       if ui.button("next world").clicked() {
-        self.sim.reset(self.sim.seed().wrapping_add(1));
+        self.engine.reset(seed.wrapping_add(1));
         self.drawn = None;
       }
     });
     ui.label(format!(
       "seed {}   step {}",
-      self.sim.seed(),
-      self.sim.step_count()
+      self.engine.seed(),
+      self.engine.step_count()
     ));
     let save = ui.button("save snapshot").on_hover_text(
-      "writes the whole world to a file in the working directory, to start \
-       from again with --load; the nets make it large",
+      "writes the whole world to a file in the working directory of whoever \
+       steps it, to start from again with --load; the nets make it large",
     );
     if save.clicked() {
-      let name =
-        format!("brine-{}-{}.snap", self.sim.seed(), self.sim.step_count());
-      let path = path::absolute(&name).unwrap_or_else(|_| name.into());
-      self.notice = Some(match self.sim.save(&path) {
-        Ok(()) => format!("saved {}", path.display()),
-        Err(report) => format!("{report:#}"),
+      self.notice = Some(match &mut self.engine {
+        Engine::Here(sim) => {
+          let name = format!("brine-{}-{}.snap", sim.seed(), sim.step_count());
+          let path = path::absolute(&name).unwrap_or_else(|_| name.into());
+          match sim.save(&path) {
+            Ok(()) => format!("saved {}", path.display()),
+            Err(report) => format!("{report:#}"),
+          }
+        },
+        Engine::There(watch) => {
+          watch.save();
+          "saving on the server".to_owned()
+        },
       });
     }
     if let Some(notice) = &self.notice {
@@ -791,7 +791,7 @@ impl App {
     .on_hover_text("time per frame: more is faster but choppier");
     ui.separator();
 
-    let s = self.sim.stats();
+    let s = self.engine.stats();
     egui::Grid::new("stats").num_columns(2).show(ui, |ui| {
       let mut row = |name: &str, value: String| {
         ui.label(name);
@@ -829,7 +829,7 @@ impl App {
       self.set_layout(layout);
     }
     ui.add(egui::Slider::new(&mut self.brush, 1.0..=40.0).text("brush"));
-    let view = &mut self.sim.view;
+    let view = self.engine.view();
     ui.add(
       egui::Slider::new(&mut view.field_gain, 0.0..=2.0).text("field glow"),
     );
@@ -848,9 +848,9 @@ impl App {
       .default_open(true)
       .show(ui, |ui| {
         if ui.button("defaults").clicked() {
-          self.sim.params = self.sim.defaults;
+          *self.engine.params() = self.engine.defaults();
         }
-        for (spec, value) in SPECS.iter().zip(&mut self.sim.params.0) {
+        for (spec, value) in SPECS.iter().zip(&mut self.engine.params().0) {
           ui.add(
             egui::Slider::new(value, spec.min..=spec.max)
               .logarithmic(spec.log)
@@ -938,12 +938,35 @@ impl eframe::App for App {
 
 /// Opens the window and runs until it is closed.
 pub fn run(args: Args) -> Result<()> {
-  let shape = args.shape()?;
+  // A window that only watches needs no room for a world of its own.
+  let shape = match args.watch {
+    Some(_) => None,
+    None => Some(args.shape()?),
+  };
   let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
   setup.instance_descriptor.backends = wgpu::Backends::PRIMARY;
   setup.power_preference = wgpu::PowerPreference::HighPerformance;
-  setup.device_descriptor =
-    Arc::new(move |adapter| sim::device_descriptor(adapter, shape));
+  if let Some(index) = args.gpu {
+    setup.native_adapter_selector = Some(Arc::new(move |adapters, _| {
+      headless::pick(adapters.to_vec(), index)
+        .map_err(|report| format!("{report:#}"))
+    }));
+  }
+  setup.device_descriptor = Arc::new(move |adapter| {
+    shape.map_or_else(
+      || {
+        wgpu::DeviceDescriptor {
+          label: Some("brine"),
+          required_limits: wgpu::Limits {
+            max_texture_dimension_2d: 8192,
+            ..wgpu::Limits::default()
+          },
+          ..Default::default()
+        }
+      },
+      |shape| sim::device_descriptor(adapter, shape),
+    )
+  });
   let options = eframe::NativeOptions {
     viewport: egui::ViewportBuilder::default()
       .with_title("brine")

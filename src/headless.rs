@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::wgpu;
-use misstep::{Result, ResultExt as _};
+use misstep::{Result, ResultExt as _, bail};
 
 use crate::{
   Args,
@@ -21,18 +21,56 @@ fn tagged(path: &Path, tag: &str) -> PathBuf {
   path.with_file_name(format!("{stem}_{tag}.png"))
 }
 
-pub fn run(args: &Args, steps: u32) -> Result<()> {
+/// A GPU opened without a window, and a fresh world on it.
+pub struct Gpu {
+  pub device: wgpu::Device,
+  pub queue:  wgpu::Queue,
+  /// What the GPU calls itself.
+  pub name:   String,
+  pub sim:    Sim,
+}
+
+/// The GPU with this number among `adapters`, in the order the system lists
+/// them.
+pub fn pick(
+  mut adapters: Vec<wgpu::Adapter>,
+  index: usize,
+) -> Result<wgpu::Adapter> {
+  if index < adapters.len() {
+    return Ok(adapters.swap_remove(index));
+  }
+  let known: Vec<String> = (0..)
+    .zip(&adapters)
+    .map(|(k, adapter): (usize, _)| {
+      let info = adapter.get_info();
+      format!("  {k}: {} ({:?})", info.name, info.backend)
+    })
+    .collect();
+  bail!("there is no GPU {index}; there are:\n{}", known.join("\n"))
+}
+
+/// Opens the GPU asked for, or the fastest, and starts the world asked for
+/// on it.
+pub fn open(args: &Args) -> Result<Gpu> {
   let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
     backends: wgpu::Backends::PRIMARY,
     ..wgpu::InstanceDescriptor::new_without_display_handle()
   });
-  let adapter = pollster::block_on(instance.request_adapter(
-    &wgpu::RequestAdapterOptions {
-      power_preference: wgpu::PowerPreference::HighPerformance,
-      ..Default::default()
+  let adapter = match args.gpu {
+    Some(index) => {
+      let all = instance.enumerate_adapters(wgpu::Backends::PRIMARY);
+      pick(pollster::block_on(all), index)?
     },
-  ))
-  .context("finding a GPU")?;
+    None => {
+      pollster::block_on(instance.request_adapter(
+        &wgpu::RequestAdapterOptions {
+          power_preference: wgpu::PowerPreference::HighPerformance,
+          ..Default::default()
+        },
+      ))
+      .context("finding a GPU")?
+    },
+  };
   let shape = args.shape()?;
   sim::check_adapter(&adapter, shape)?;
   let (device, queue) = pollster::block_on(
@@ -43,16 +81,30 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
   let mut sim = Sim::new(&device, &queue, shape, args.seed, FORMAT)?;
   args.apply(&mut sim)?;
   let info = adapter.get_info();
+  let name = format!("{} ({:?})", info.name, info.backend);
   println!(
-    "{} ({:?})  n={}  grid={}  channels={}  weights={} MiB  filtering={}",
-    info.name,
-    info.backend,
+    "{name}  n={}  grid={}  channels={}  weights={} MiB  filtering={}",
     sim.n(),
     sim.g(),
     shape.channels,
     shape.weight_bytes() >> 20,
     sim.filterable(),
   );
+  Ok(Gpu {
+    device,
+    queue,
+    name,
+    sim,
+  })
+}
+
+pub fn run(args: &Args, steps: u32) -> Result<()> {
+  let Gpu {
+    device,
+    queue,
+    mut sim,
+    ..
+  } = open(args)?;
 
   let camera = Camera::new(&device, args.size);
   let every = args.every.max(1);

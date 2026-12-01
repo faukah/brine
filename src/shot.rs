@@ -3,7 +3,7 @@
 use std::{fs::File, io::BufWriter, path::Path};
 
 use eframe::wgpu;
-use misstep::{Result, ResultExt as _};
+use misstep::{Result, ResultExt as _, bail, ensure};
 
 use crate::sim::Sim;
 
@@ -107,6 +107,48 @@ impl Camera {
 
     write_png(path, [self.size, self.size], &pixels)
   }
+}
+
+/// Writes a square frame of `sim` to `path` as a line on the control socket
+/// asks for it. `place` is nothing for the whole world, `view` for what
+/// `sim.view` shows, or a centre and a zoom; a number before it is the side
+/// in pixels.
+pub fn command(
+  device: &wgpu::Device,
+  queue: &wgpu::Queue,
+  sim: &mut Sim,
+  path: &Path,
+  place: &[&str],
+) -> Result<String> {
+  let (size, place) = match place.split_first() {
+    Some((first, rest)) if first.parse::<u32>().is_ok() => {
+      (first.parse::<u32>()?, rest)
+    },
+    _ => (2048, place),
+  };
+  ensure!(
+    (64..=8192).contains(&size),
+    "a frame is 64 to 8192 pixels wide"
+  );
+  let half = sim.g() as f32 / 2.0;
+  let (centre, zoom): ([f32; 2], f32) = match place {
+    [] => ([half, half], 1.0),
+    ["view"] => (sim.view.centre, sim.view.zoom),
+    [x, y, zoom] => ([x.parse()?, y.parse()?], zoom.parse()?),
+    _ => bail!("shot wants: path [size] [view | x y zoom]"),
+  };
+  let camera = Camera::new(device, size);
+  let seen = (sim.view.centre, sim.view.zoom);
+  (sim.view.centre, sim.view.zoom) = (centre, zoom);
+  let shot = camera.shoot(device, queue, sim, path);
+  (sim.view.centre, sim.view.zoom) = seen;
+  shot?;
+  Ok(format!(
+    "wrote {}  centre {:.1} {:.1}  zoom {zoom:.2}",
+    path.display(),
+    centre[0],
+    centre[1],
+  ))
 }
 
 /// Writes tightly packed RGBA8 pixels as a PNG.

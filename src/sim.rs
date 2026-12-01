@@ -37,8 +37,12 @@ use crate::{
   walls::Walls,
 };
 
+mod canvas;
+mod pack;
 mod snapshot;
 
+pub use canvas::Canvas;
+pub use pack::Packed;
 pub use snapshot::shape_of;
 
 /// Size of the shader's `P` (particle state) struct.
@@ -57,12 +61,10 @@ const STATS_BYTES: u64 = 64;
 /// Timestamps a timed step takes: one before and one after each pass.
 const STAMPS: u32 = 2 * PASSES.len() as u32;
 const STAMP_BYTES: u64 = STAMPS as u64 * 8;
-/// Depth buffer the world is drawn with: how far a pixel is from the centre
-/// of the particle drawn there.
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// How large a simulation is.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct Shape {
   /// Particle slots.
   pub n:        u32,
@@ -208,19 +210,6 @@ struct SunGpu {
   pad:   [u32; 3],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ViewGpu {
-  cam:        [f32; 2],
-  scale:      [f32; 2],
-  viewport:   [f32; 2],
-  radius_px:  f32,
-  field_gain: f32,
-  paper:      f32,
-  motion:     f32,
-  pad:        [f32; 2],
-}
-
 /// A drifting gaussian energy source.
 struct Sun {
   centre: [f64; 2],
@@ -233,7 +222,8 @@ struct Sun {
 }
 
 /// Averages over the steps since the previous readback.
-#[derive(Clone, Copy, Default)]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct Stats {
   pub pop:       f32,
   pub births:    f32,
@@ -321,9 +311,25 @@ pub struct View {
   pub motion:     bool,
 }
 
+impl View {
+  /// The whole of a world of this shape, as it is first looked at.
+  pub fn whole(shape: Shape) -> Self {
+    let g = shape.grid as f32;
+    Self {
+      centre:     [g / 2.0, g / 2.0],
+      zoom:       1.0,
+      field_gain: 0.06,
+      // small enough that a crowded world still shows gaps
+      radius:     (0.5 * g / (shape.n as f32).sqrt()).clamp(0.2, 0.5),
+      paper:      false,
+      motion:     false,
+    }
+  }
+}
+
 /// What a binding slot holds; its binding number is its position.
 #[derive(Clone, Copy)]
-enum Slot {
+pub enum Slot {
   Uniform,
   Storage,
   ReadOnly,
@@ -336,7 +342,7 @@ enum Slot {
   FieldOut,
 }
 
-fn layout(
+pub fn layout(
   device: &wgpu::Device,
   label: &str,
   visibility: wgpu::ShaderStages,
@@ -402,7 +408,7 @@ fn layout(
   })
 }
 
-fn bind(
+pub fn bind(
   device: &wgpu::Device,
   label: &str,
   layout: &wgpu::BindGroupLayout,
@@ -417,6 +423,49 @@ fn bind(
     layout,
     entries: &entries,
   })
+}
+
+/// Compiles `parts`, one after the other, behind the sizes of `shape` and
+/// what every shader shares.
+pub fn module(
+  device: &wgpu::Device,
+  shape: Shape,
+  label: &str,
+  parts: &[&str],
+) -> wgpu::ShaderModule {
+  let Shape {
+    n,
+    grid: g,
+    brain,
+    channels,
+  } = shape;
+  let source = format!(
+    "const N: u32 = {n}u;\nconst G: u32 = {g}u;\nconst GI: i32 = {g};\nconst \
+     GF: f32 = {g}.0;\nconst HM: u32 = {brain}u;\nconst HV4: u32 = \
+     {}u;\nconst F: u32 = {channels}u;\nconst L: u32 = {}u;\n{}\n{}",
+    brain / 4,
+    shape.layers(),
+    include_str!("shaders/common.wgsl"),
+    parts.join("\n"),
+  );
+  // wgpu counts the turns of every shader loop, to break out of one that
+  // would never end, and guards every integer division. The counting alone
+  // took a third of a step, the guards a twentieth of what was left.
+  let checks = wgpu::ShaderRuntimeChecks {
+    force_loop_bounding: false,
+    int_div_checks: false,
+    ..wgpu::ShaderRuntimeChecks::checked()
+  };
+  let descriptor = wgpu::ShaderModuleDescriptor {
+    label:  Some(label),
+    source: wgpu::ShaderSource::Wgsl(source.into()),
+  };
+  // SAFETY: every loop in the shaders is a `for` over a counter that only
+  // goes up, to a bound that does not change while it runs, so none runs
+  // forever. Every integer divisor is a positive constant, a size of the
+  // world, or `max(.., 1)`, so none is zero and none is -1. Accesses stay
+  // bounds-checked.
+  unsafe { device.create_shader_module_trusted(descriptor, checks) }
 }
 
 fn compute_pipeline(
@@ -573,7 +622,6 @@ pub struct Sim {
 
   uniform_buf: wgpu::Buffer,
   sun_buf:     wgpu::Buffer,
-  view_buf:    wgpu::Buffer,
   stats_buf:   wgpu::Buffer,
   stats_read:  wgpu::Buffer,
   delta_buf:   wgpu::Buffer,
@@ -596,13 +644,14 @@ pub struct Sim {
   snap:        [wgpu::Buffer; 2],
   field_tex:   [wgpu::Texture; 2],
 
-  pipe_particles:  wgpu::ComputePipeline,
-  pipe_birth:      wgpu::ComputePipeline,
-  pipe_init:       wgpu::ComputePipeline,
-  pipe_field:      wgpu::ComputePipeline,
-  pipe_order:      [wgpu::ComputePipeline; ORDERING.len()],
-  pipe_background: wgpu::RenderPipeline,
-  pipe_points:     wgpu::RenderPipeline,
+  pipe_particles: wgpu::ComputePipeline,
+  pipe_birth:     wgpu::ComputePipeline,
+  pipe_init:      wgpu::ComputePipeline,
+  pipe_field:     wgpu::ComputePipeline,
+  pipe_order:     [wgpu::ComputePipeline; ORDERING.len()],
+  canvas:         Canvas,
+  /// What packs the world up for a window elsewhere, once somebody watches.
+  packer:         Option<pack::Packer>,
 
   // Indexed by parity.
   bg_particles: [wgpu::BindGroup; 2],
@@ -611,8 +660,6 @@ pub struct Sim {
   bg_order:     [wgpu::BindGroup; 2],
   bg_view:      [wgpu::BindGroup; 2],
   bg_points:    wgpu::BindGroup,
-  /// Depth buffer for [`Self::render`] and the size it was made for.
-  depth:        Option<(u32, u32, wgpu::TextureView)>,
 
   timers:        Option<Timers>,
   stats:         Stats,
@@ -636,8 +683,8 @@ impl Sim {
     let Shape {
       n,
       grid: g,
-      brain,
       channels,
+      ..
     } = shape;
     let filterable = device
       .features()
@@ -692,7 +739,6 @@ impl Sim {
     );
     let uniform_buf = buffer("uniforms", size_of::<Uniforms>() as u64, uniform);
     let sun_buf = buffer("suns", (K_SUN * size_of::<SunGpu>()) as u64, uniform);
-    let view_buf = buffer("view", size_of::<ViewGpu>() as u64, uniform);
 
     let texture = |label: &str, layers, format, usage| {
       device.create_texture(&wgpu::TextureDescriptor {
@@ -749,40 +795,18 @@ impl Sim {
       ..Default::default()
     });
 
-    let common = format!(
-      "const N: u32 = {n}u;\nconst G: u32 = {g}u;\nconst GI: i32 = \
-       {g};\nconst GF: f32 = {g}.0;\nconst HM: u32 = {brain}u;\nconst HV4: \
-       u32 = {}u;\nconst F: u32 = {channels}u;\nconst L: u32 = {}u;\n{}",
-      brain / 4,
-      shape.layers(),
-      include_str!("shaders/common.wgsl")
-    );
-    // wgpu counts the turns of every shader loop, to break out of one that
-    // would never end, and guards every integer division. The counting alone
-    // took a third of a step, the guards a twentieth of what was left.
-    let checks = wgpu::ShaderRuntimeChecks {
-      force_loop_bounding: false,
-      int_div_checks: false,
-      ..wgpu::ShaderRuntimeChecks::checked()
-    };
-    let module = |label: &str, body: &str| {
-      let descriptor = wgpu::ShaderModuleDescriptor {
-        label:  Some(label),
-        source: wgpu::ShaderSource::Wgsl(format!("{common}\n{body}").into()),
-      };
-      // SAFETY: every loop in the shaders is a `for` over a counter that only
-      // goes up, to a bound that does not change while it runs, so none runs
-      // forever. Every integer divisor is a positive constant, a size of the
-      // world, or `max(.., 1)`, so none is zero and none is -1. Accesses stay
-      // bounds-checked.
-      unsafe { device.create_shader_module_trusted(descriptor, checks) }
-    };
+    let shader =
+      |label: &str, parts: &[&str]| module(device, shape, label, parts);
     let mod_particles =
-      module("particles", include_str!("shaders/particle.wgsl"));
-    let mod_birth = module("birth", include_str!("shaders/birth.wgsl"));
-    let mod_field = module("field", include_str!("shaders/field.wgsl"));
-    let mod_order = module("order", include_str!("shaders/order.wgsl"));
-    let mod_render = module("render", include_str!("shaders/render.wgsl"));
+      shader("particles", &[include_str!("shaders/particle.wgsl")]);
+    let mod_birth = shader("birth", &[include_str!("shaders/birth.wgsl")]);
+    let mod_field = shader("field", &[include_str!("shaders/field.wgsl")]);
+    let mod_order = shader("order", &[include_str!("shaders/order.wgsl")]);
+    let mod_render = shader("render", &[
+      include_str!("shaders/tint.wgsl"),
+      include_str!("shaders/look.wgsl"),
+      include_str!("shaders/render.wgsl"),
+    ]);
 
     let compute = wgpu::ShaderStages::COMPUTE;
     let lay_particles = layout(device, "particles", compute, &[
@@ -866,71 +890,13 @@ impl Sim {
       compute_pipeline(device, "order", &lay_order, &mod_order, entry)
     });
 
-    let render_layout =
-      device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label:              Some("render"),
-        bind_group_layouts: &[Some(&lay_view), Some(&lay_points)],
-        immediate_size:     0,
-      });
-    // Particles write how far each pixel is from their centre as its depth,
-    // so where several overlap the nearest wins; the background ignores it.
-    let render_pipeline =
-      |label: &str, vertex: &str, fragment: &str, blend, nearest: bool| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-          label:          Some(label),
-          layout:         Some(&render_layout),
-          vertex:         wgpu::VertexState {
-            module:              &mod_render,
-            entry_point:         Some(vertex),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers:             &[],
-          },
-          primitive:      wgpu::PrimitiveState::default(),
-          depth_stencil:  Some(wgpu::DepthStencilState {
-            format:              DEPTH,
-            depth_write_enabled: Some(nearest),
-            depth_compare:       Some(if nearest {
-              wgpu::CompareFunction::LessEqual
-            } else {
-              wgpu::CompareFunction::Always
-            }),
-            stencil:             wgpu::StencilState::default(),
-            bias:                wgpu::DepthBiasState::default(),
-          }),
-          multisample:    wgpu::MultisampleState::default(),
-          fragment:       Some(wgpu::FragmentState {
-            module:              &mod_render,
-            entry_point:         Some(fragment),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets:             &[Some(wgpu::ColorTargetState {
-              format,
-              blend,
-              write_mask: wgpu::ColorWrites::ALL,
-            })],
-          }),
-          multiview_mask: None,
-          cache:          None,
-        })
-      };
-    let pipe_background =
-      render_pipeline("background", "bgVS", "bgFS", None, false);
-    let pipe_points = render_pipeline(
-      "points",
-      "ptVS",
-      "ptFS",
-      Some(wgpu::BlendState {
-        color: wgpu::BlendComponent {
-          src_factor: wgpu::BlendFactor::SrcAlpha,
-          dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-          operation:  wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-          src_factor: wgpu::BlendFactor::One,
-          dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-          operation:  wgpu::BlendOperation::Add,
-        },
-      }),
-      true,
+    let canvas = Canvas::new(
+      device,
+      queue,
+      &mod_render,
+      [&lay_view, &lay_points],
+      format,
+      g,
     );
 
     // Parity p: field[p] is current and field[1 - p] is next; occ[p], table[p]
@@ -1002,7 +968,7 @@ impl Sim {
     });
     let bg_view = [0_usize, 1].map(|p| {
       bind(device, "view", &lay_view, vec![
-        view_buf.as_entire_binding(),
+        canvas.view_buf().as_entire_binding(),
         field_res(p),
         walls_res(),
       ])
@@ -1016,7 +982,6 @@ impl Sim {
       bail!("GPU setup failed: {error}");
     }
 
-    let half = g as f32 / 2.0;
     let mut sim = Self {
       device: device.clone(),
       queue: queue.clone(),
@@ -1029,15 +994,7 @@ impl Sim {
       filterable,
       params: Params::default(),
       defaults: Params::default(),
-      view: View {
-        centre:     [half, half],
-        zoom:       1.0,
-        field_gain: 0.06,
-        // small enough that a crowded world still shows gaps
-        radius:     (0.5 * g as f32 / (shape.n as f32).sqrt()).clamp(0.2, 0.5),
-        paper:      false,
-        motion:     false,
-      },
+      view: View::whole(shape),
       walls: Walls::new(g),
       suns: make_suns(seed, g, shape.lit()),
       sun_pos: [[0.0; 2]; K_SUN],
@@ -1045,7 +1002,6 @@ impl Sim {
       physics: Physics::new(shape, seed),
       uniform_buf,
       sun_buf,
-      view_buf,
       stats_buf,
       stats_read,
       delta_buf,
@@ -1068,9 +1024,8 @@ impl Sim {
       pipe_init,
       pipe_field,
       pipe_order,
-      pipe_background,
-      pipe_points,
-      depth: None,
+      canvas,
+      packer: None,
       bg_particles,
       bg_birth,
       bg_field,
@@ -1389,77 +1344,13 @@ impl Sim {
     height: u32,
   ) {
     self.flush_walls();
-    if !matches!(self.depth, Some((w, h, _)) if w == width && h == height) {
-      let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-        label:           Some("depth"),
-        size:            wgpu::Extent3d {
-          width,
-          height,
-          depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count:    1,
-        dimension:       wgpu::TextureDimension::D2,
-        format:          DEPTH,
-        usage:           wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats:    &[],
-      });
-      let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-      self.depth = Some((width, height, view));
-    }
-    let (w, h) = (width as f32, height as f32);
-    // Pixels per cell.
-    let ppc = w.min(h) / self.shape.grid as f32 * self.view.zoom;
-    let view = ViewGpu {
-      cam:        self.view.centre,
-      scale:      [2.0 * ppc / w, 2.0 * ppc / h],
-      viewport:   [w, h],
-      radius_px:  (ppc * self.view.radius).max(0.6),
-      field_gain: self.view.field_gain,
-      paper:      f32::from(u8::from(self.view.paper)),
-      motion:     f32::from(u8::from(self.view.motion)),
-      pad:        [0.0; 2],
-    };
-    self
-      .queue
-      .write_buffer(&self.view_buf, 0, bytemuck::bytes_of(&view));
-    let mut encoder = self
-      .device
-      .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label:                    Some("world"),
-        color_attachments:        &[Some(wgpu::RenderPassColorAttachment {
-          view:           target,
-          depth_slice:    None,
-          resolve_target: None,
-          ops:            wgpu::Operations {
-            load:  wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            store: wgpu::StoreOp::Store,
-          },
-        })],
-        depth_stencil_attachment: self.depth.as_ref().map(|(_, _, view)| {
-          wgpu::RenderPassDepthStencilAttachment {
-            view,
-            depth_ops: Some(wgpu::Operations {
-              load:  wgpu::LoadOp::Clear(1.0),
-              store: wgpu::StoreOp::Discard,
-            }),
-            stencil_ops: None,
-          }
-        }),
-        timestamp_writes:         None,
-        occlusion_query_set:      None,
-        multiview_mask:           None,
-      });
-      pass.set_bind_group(0, &self.bg_view[self.parity], &[]);
-      pass.set_bind_group(1, &self.bg_points, &[]);
-      pass.set_pipeline(&self.pipe_background);
-      pass.draw(0..3, 0..1);
-      pass.set_pipeline(&self.pipe_points);
-      pass.draw(0..6, 0..self.shape.n);
-    }
-    self.queue.submit([encoder.finish()]);
+    self.canvas.draw(
+      target,
+      [width, height],
+      &self.view,
+      [&self.bg_view[self.parity], &self.bg_points],
+      self.shape.n,
+    );
   }
 
   /// Asks the GPU for the counters gathered since the last request. The
