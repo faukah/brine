@@ -109,7 +109,7 @@ fn spawn(i: u32, s0: u32, gseed: u32, pos: vec2f) {
   // to which side of itself it leaves its signals: any, and any distance up to the furthest
   let side = rs(&g) * 6.2831853;
   gn[i].a = vec4f(vec2f(cos(side), sin(side)) * rs(&g), 0.0, 0.0);
-  for (var j = 0u; j < HV4; j++) { hs[i * HV4 + j] = vec4f(0.0); }
+  for (var j = 0u; j < MV4; j++) { hs[i * MV4 + j] = vec4f(0.0); }
   settle(i, p);
 }
 
@@ -213,8 +213,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   p.h = u32(clamp(h, 2, i32(HM)));
   // a colour that drifts with descent, so relatives look alike
   p.hue = fract(pp.hue + rn(&rng) * mc * 0.15 + 1.0);
-  // the child starts out in its parent's state of mind
-  for (var j = 0u; j < HV4; j++) { hs[i * HV4 + j] = hs[parent * HV4 + j]; }
+  // the child starts out in its parent's state of mind, and with what its parent last thought
+  for (var j = 0u; j < MV4; j++) { hs[i * MV4 + j] = hs[parent * MV4 + j]; }
 
   // mutated weights
   let wb = i * WORDS;

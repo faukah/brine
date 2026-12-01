@@ -120,6 +120,12 @@ impl Shape {
     (2 * self.layers() + self.signals().div_ceil(4) + 1) as u64 * 16
   }
 
+  /// Size of a particle's mind: one `f32` for each unit of its net's state
+  /// and for each of its outputs, in whole `vec4f`s.
+  const fn mind_bytes(self) -> u64 {
+    (self.brain / 4 + (self.channels + 11).div_ceil(4)) as u64 * 16
+  }
+
   /// Largest network a particle can evolve, in int8 weights: every state
   /// unit reads every input and every state unit, every output reads every
   /// state unit. The net takes in every channel and sixteen other things,
@@ -651,8 +657,7 @@ impl Sim {
     let state = buffer("state", u64::from(n) * P_BYTES, kept);
     let genome = buffer("genome", u64::from(n) * shape.genome_bytes(), kept);
     let weights = buffer("weights", shape.weight_bytes(), kept);
-    // Recurrent state: one f32 per unit.
-    let mind = buffer("mind", u64::from(n) * u64::from(brain) * 4, kept);
+    let mind = buffer("mind", u64::from(n) * shape.mind_bytes(), kept);
     let claim = buffer("claim", u64::from(n) * 4, kept);
     let delta_buf =
       buffer("delta", cells * u64::from(channels) * 4, storage | copy_dst);

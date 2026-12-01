@@ -48,8 +48,11 @@ const WORLDS: [World; 4] = [
   // signal pulls or pushes a newcomer at random, so kinds chase, flee and
   // ring each other instead of sorting. Each leaves its signals to one side
   // of itself, the side its genome names, so a heap of kin that likes its
-  // own signals travels, with whoever it draws in tow. Lives are long, and
-  // newcomers with random genomes fill the empty slots as dust.
+  // own signals travels, with whoever it draws in tow. Its net only decides
+  // when it splits, what it writes and how loud it calls, and a net that
+  // thinks on every fourth step does that as well as one that thinks on
+  // each. Lives are long, and newcomers with random genomes fill the empty
+  // slots as dust.
   World {
     name:     "sea",
     n:        1_048_576,
@@ -62,6 +65,7 @@ const WORLDS: [World; 4] = [
       ("glide", 0.6),
       ("flock", 0.0),
       ("aim", 3.0),
+      ("think", 4.0),
       ("cling", 48.0),
       ("crowd", 0.0),
       ("noise", 0.0),

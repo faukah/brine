@@ -11,7 +11,7 @@
 @group(0) @binding(9) var fld: texture_2d_array<f32>;
 @group(0) @binding(10) var samp: sampler;
 @group(0) @binding(11) var walls: texture_2d<f32>;
-@group(0) @binding(12) var<storage, read_write> hs: array<vec4f>;
+@group(0) @binding(12) var<storage, read_write> hs: array<vec4f>; // per particle: its net's state, then what it last put out
 @group(0) @binding(13) var<storage, read_write> ready: array<atomic<u32>>;
 // Who was in each cell, and where and how everyone was, when the last step ended. Particles act on each other
 // through these and through the mail, never on each other's live state.
@@ -263,45 +263,66 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     likeR = taste(i, sampAll(uv + (fwd * cf + side * sf) * reach));
     better = vec2f(likeC - 0.5 * (likeL + likeR), likeR - likeL);
   }
-  var x: array<vec4f, IN_V4>;
-  for (var k = 0u; k < L; k++) { x[k] = c[k] / (vec4f(1.0) + c[k]) * 2.0 - 1.0; }
-  // everything else a particle knows, in its own frame so that behaviour does not depend on compass direction
-  x[L] = vec4f(tanh(better.x), tanh(better.y), length(p.vel), tanh((gain - cost + got) * 200.0));
-  let near = f32(occPrev[ci]);
-  x[L + 1u] = vec4f(tanh(p.energy * 0.5) * 2.0 - 1.0, tanh(p.age / u.ageScale) * 2.0 - 1.0, near / (near + 2.0) * 2.0 - 1.0, 1.0);
-  // the nearest it does not hold: how close, how alike in descent, how much richer; and how many it holds
+  // the nearest it does not hold: how close, which way, how alike in descent
   let close = select(0.0, 1.0 - nd / GRASP, met);
   let nhat = nv / max(nd, 0.05);
   let kin = 1.0 - 4.0 * abs(fract(ns.w - p.hue + 0.5) - 0.5);
-  x[L + 2u] = vec4f(close * 2.0 - 1.0, select(0.0, kin, met), select(0.0, tanh(ns.z - p.energy), met), f32(links) * 0.5 - 1.0);
-  x[L + 3u] = vec4f(dot(nhat, fwd) * close, dot(nhat, side) * close, tanh(dot(drag, fwd)), tanh(dot(drag, side)));
 
-  // ---- the particle's own recurrent net ----
+  // ---- the particle's own recurrent net. It thinks on every u.think-th step and in between goes by what it
+  // last thought: reading a net's weights is most of what a step costs. Whose turn it is goes by tile, so
+  // that those taken one after the other think together. ----
   let wb = i * WORDS;
-  let sb = i * HV4;
-  let nh = (h + 3u) >> 2u;
-  var prev: array<vec4f, HV4>;
-  for (var j = 0u; j < HV4; j++) { prev[j] = hs[sb + j]; }
-  var hid: array<vec4f, HV4>;
-  let gx = 3.0 / sqrt(f32(IN_V4 * 4u));
-  let gh = 1.6 / sqrt(f32(h)); // just short of chaos, so a mood lasts
-  for (var k = 0u; k < h; k++) {
-    let bx = wb + k * IN_V4;
-    var ax = 0.0;
-    for (var j = 0u; j < IN_V4; j++) { ax += dot(unpack4x8snorm(wt[bx + j]), x[j]); }
-    let bh = wb + WX + k * HV4;
-    var ah = 0.0;
-    for (var j = 0u; j < nh; j++) { ah += dot(unpack4x8snorm(wt[bh + j]), prev[j]); }
-    hid[k >> 2u][k & 3u] = tanh(ax * gx + ah * gh);
-  }
-  for (var j = 0u; j < HV4; j++) { hs[sb + j] = hid[j]; }
+  let sb = i * MV4;
+  let every = max(u32(u.think), 1u);
+  let tile = (u32(cell.y) / TILE) * (G / TILE) + u32(cell.x) / TILE;
   var o: array<f32, OUT>;
-  let go = 4.0 / sqrt(f32(h));
-  for (var q = 0u; q < OUT; q++) {
-    let b = wb + WX + WH + q * HV4;
-    var acc = 0.0;
-    for (var j = 0u; j < nh; j++) { acc += dot(unpack4x8snorm(wt[b + j]), hid[j]); }
-    o[q] = acc * go;
+  if ((tile + u.step) % every == 0u) {
+    var x: array<vec4f, IN_V4>;
+    for (var k = 0u; k < L; k++) { x[k] = c[k] / (vec4f(1.0) + c[k]) * 2.0 - 1.0; }
+    // everything else a particle knows, in its own frame so that behaviour does not depend on compass direction
+    x[L] = vec4f(tanh(better.x), tanh(better.y), length(p.vel), tanh((gain - cost + got) * 200.0));
+    let near = f32(occPrev[ci]);
+    x[L + 1u] = vec4f(tanh(p.energy * 0.5) * 2.0 - 1.0, tanh(p.age / u.ageScale) * 2.0 - 1.0, near / (near + 2.0) * 2.0 - 1.0, 1.0);
+    // the nearest it does not hold: how close, how alike, how much richer; and how many it holds
+    x[L + 2u] = vec4f(close * 2.0 - 1.0, select(0.0, kin, met), select(0.0, tanh(ns.z - p.energy), met), f32(links) * 0.5 - 1.0);
+    x[L + 3u] = vec4f(dot(nhat, fwd) * close, dot(nhat, side) * close, tanh(dot(drag, fwd)), tanh(dot(drag, side)));
+
+    let nh = (h + 3u) >> 2u;
+    var prev: array<vec4f, HV4>;
+    for (var j = 0u; j < HV4; j++) { prev[j] = hs[sb + j]; }
+    var hid: array<vec4f, HV4>;
+    let gx = 3.0 / sqrt(f32(IN_V4 * 4u));
+    let gh = 1.6 / sqrt(f32(h)); // just short of chaos, so a mood lasts
+    for (var k = 0u; k < h; k++) {
+      let bx = wb + k * IN_V4;
+      var ax = 0.0;
+      for (var j = 0u; j < IN_V4; j++) { ax += dot(unpack4x8snorm(wt[bx + j]), x[j]); }
+      let bh = wb + WX + k * HV4;
+      var ah = 0.0;
+      for (var j = 0u; j < nh; j++) { ah += dot(unpack4x8snorm(wt[bh + j]), prev[j]); }
+      hid[k >> 2u][k & 3u] = tanh(ax * gx + ah * gh);
+    }
+    for (var j = 0u; j < HV4; j++) { hs[sb + j] = hid[j]; }
+    let go = 4.0 / sqrt(f32(h));
+    for (var q = 0u; q < OUT; q++) {
+      let b = wb + WX + WH + q * HV4;
+      var acc = 0.0;
+      for (var j = 0u; j < nh; j++) { acc += dot(unpack4x8snorm(wt[b + j]), hid[j]); }
+      o[q] = acc * go;
+    }
+    // kept for the steps it does not think on, if there are any
+    if (every > 1u) {
+      for (var j = 0u; j < OV4; j++) {
+        var v = vec4f(0.0);
+        for (var m = 0u; m < 4u; m++) { if (j * 4u + m < OUT) { v[m] = o[j * 4u + m]; } }
+        hs[sb + HV4 + j] = v;
+      }
+    }
+  } else {
+    for (var j = 0u; j < OV4; j++) {
+      let v = hs[sb + HV4 + j];
+      for (var m = 0u; m < 4u; m++) { if (j * 4u + m < OUT) { o[j * 4u + m] = v[m]; } }
+    }
   }
 
   // ---- hands: let go of everyone, or give to those it holds and take hold of the nearest ----

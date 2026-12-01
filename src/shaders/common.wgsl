@@ -19,6 +19,8 @@ const OUT: u32 = F + 11u;
 const O_AIM: u32 = 4u;
 const O_SIG: u32 = 4u + FOOD;
 const O_ACT: u32 = O_SIG + SIG;
+const OV4: u32 = (OUT + 3u) / 4u; // vec4s that hold a net's outputs
+const MV4: u32 = HV4 + OV4;       // vec4s of a particle's mind: its net's state, then what it last put out
 const WX: u32 = HM * IN_V4;            // words: input -> state
 const WH: u32 = HM * HV4;              // words: state -> state
 const WORDS: u32 = WX + WH + OUT * HV4; // u32 words per particle, 4 int8 weights each
@@ -45,7 +47,7 @@ struct U {
   touch: f32, excrete: f32, crave: f32, leak: f32,
   suns: f32, drift: f32, glow: f32,
   passive: f32, force: f32, glide: f32, flock: f32,
-  aim: f32,
+  aim: f32, think: f32,
   decay: array<vec4f, LMAX>,
   diff: array<vec4f, LMAX>,
 }

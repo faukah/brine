@@ -19,7 +19,7 @@ use misstep::{Result, ResultExt as _, ensure};
 use super::{Physics, Shape, Sim, make_suns};
 use crate::params::{self, Params};
 
-const MAGIC: [u8; 8] = *b"brine\0\0\x01";
+const MAGIC: [u8; 8] = *b"brine\0\0\x02";
 
 /// Most bytes of a buffer moved between the GPU and the file in one go.
 const CHUNK: u64 = 64 << 20;

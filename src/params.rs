@@ -34,7 +34,7 @@ const fn spec(
   }
 }
 
-pub const COUNT: usize = 48;
+pub const COUNT: usize = 49;
 
 /// Floats that bring the block of tunables up to the 16-byte boundary the
 /// shader's arrays start on.
@@ -460,6 +460,16 @@ pub const SPECS: [Spec; COUNT] = [
     "how far to one side of itself a particle that does not steer may leave \
      its signals, in cells. Which side is in its genome, so a family that \
      likes its own signals travels",
+  ),
+  spec(
+    "think",
+    1.0,
+    1.0,
+    16.0,
+    false,
+    "a net thinks on every so-manieth step and its particle goes by what it \
+     last thought in between; fractions are dropped. Running the nets is most \
+     of what a step costs",
   ),
 ];
 
