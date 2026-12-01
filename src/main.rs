@@ -206,6 +206,11 @@ pub struct Args {
   #[pound(long, default = "1000")]
   every: u32,
 
+  /// Headless: time each pass of a step on the GPU and print the averages
+  /// with the stats.
+  #[pound(long)]
+  profile: bool,
+
   /// Headless: also write this many evenly spaced intermediate frames.
   #[pound(long, default = "0")]
   shots: u32,

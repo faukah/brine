@@ -52,6 +52,9 @@ const MAX_CHANNELS: usize = 32;
 /// Most suns there can be; the `suns` tunable says how many shine.
 const K_SUN: usize = 256;
 const STATS_BYTES: u64 = 64;
+/// Timestamps a timed step takes: one before and one after each pass.
+const STAMPS: u32 = 2 * PASSES.len() as u32;
+const STAMP_BYTES: u64 = STAMPS as u64 * 8;
 /// Depth buffer the world is drawn with: how far a pixel is from the centre
 /// of the particle drawn there.
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -137,8 +140,10 @@ pub fn device_descriptor(
   shape: Shape,
 ) -> wgpu::DeviceDescriptor<'static> {
   let need = shape.weight_bytes();
-  // Smooth gradient sensing wants linear filtering of the float field.
-  let features = adapter.features() & wgpu::Features::FLOAT32_FILTERABLE;
+  // Smooth gradient sensing wants linear filtering of the float field, and
+  // timing the passes wants timestamps.
+  let features = adapter.features()
+    & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::TIMESTAMP_QUERY);
   wgpu::DeviceDescriptor {
     label: Some("brine"),
     required_features: features,
@@ -266,6 +271,16 @@ impl Stats {
       self.drawn,
     )
   }
+}
+
+/// The compute passes of a step, in order.
+pub const PASSES: [&str; 3] = ["particles", "birth", "field"];
+
+/// GPU timestamps around each pass of the last step.
+struct Timers {
+  set:     wgpu::QuerySet,
+  resolve: wgpu::Buffer,
+  read:    wgpu::Buffer,
 }
 
 /// Camera and look.
@@ -567,6 +582,7 @@ pub struct Sim {
   /// Depth buffer for [`Self::render`] and the size it was made for.
   depth:        Option<(u32, u32, wgpu::TextureView)>,
 
+  timers:        Option<Timers>,
   stats:         Stats,
   stats_step:    u32,
   /// Mapping state of an outstanding readback and the steps it covers.
@@ -977,6 +993,7 @@ impl Sim {
       bg_field,
       bg_view,
       bg_points,
+      timers: None,
       stats: Stats {
         pop: n as f32,
         ..Stats::default()
@@ -1139,25 +1156,100 @@ impl Sim {
       .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     encoder.clear_buffer(&self.occ[1 - p], 0, None);
     encoder.clear_buffer(&self.ready_buf, 0, None);
-    {
-      let mut pass =
-        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-      let slots = self.shape.n.div_ceil(64);
-      pass.set_pipeline(&self.pipe_particles);
-      pass.set_bind_group(0, &self.bg_particles[p], &[]);
-      pass.dispatch_workgroups(slots, 1, 1);
-      pass.set_pipeline(&self.pipe_birth);
-      pass.set_bind_group(0, &self.bg_birth[p], &[]);
-      pass.dispatch_workgroups(slots, 1, 1);
-      pass.set_pipeline(&self.pipe_field);
-      pass.set_bind_group(0, &self.bg_field[p], &[]);
-      pass.dispatch_workgroups(self.shape.grid / 8, self.shape.grid / 8, 1);
+    let slots = self.shape.n.div_ceil(64);
+    let cells = self.shape.grid / 8;
+    let passes = [
+      (&self.pipe_particles, &self.bg_particles[p], [slots, 1]),
+      (&self.pipe_birth, &self.bg_birth[p], [slots, 1]),
+      (&self.pipe_field, &self.bg_field[p], [cells, cells]),
+    ];
+    for (k, (pipeline, group, [x, y])) in (0..).zip(passes) {
+      let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label:            Some(PASSES[k as usize]),
+        timestamp_writes: self.timers.as_ref().map(|timers| {
+          wgpu::ComputePassTimestampWrites {
+            query_set:                     &timers.set,
+            beginning_of_pass_write_index: Some(2 * k),
+            end_of_pass_write_index:       Some(2 * k + 1),
+          }
+        }),
+      });
+      pass.set_pipeline(pipeline);
+      pass.set_bind_group(0, group, &[]);
+      pass.dispatch_workgroups(x, y, 1);
+    }
+    if let Some(timers) = &self.timers {
+      encoder.resolve_query_set(&timers.set, 0..STAMPS, &timers.resolve, 0);
+      encoder.copy_buffer_to_buffer(
+        &timers.resolve,
+        0,
+        &timers.read,
+        0,
+        STAMP_BYTES,
+      );
     }
     let index = self.queue.submit([encoder.finish()]);
     self.parity ^= 1;
     self.step_count += 1;
     self.sun_clock += f64::from(self.params.drift());
     index
+  }
+
+  /// Has every step from now on time its passes; see [`Self::pass_ms`].
+  pub fn time_passes(&mut self) -> Result<()> {
+    ensure!(
+      self
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY),
+      "this GPU has no timestamp queries"
+    );
+    let buffer = |label, usage| {
+      self.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: STAMP_BYTES,
+        usage,
+        mapped_at_creation: false,
+      })
+    };
+    self.timers = Some(Timers {
+      set:     self.device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("pass timers"),
+        ty:    wgpu::QueryType::Timestamp,
+        count: STAMPS,
+      }),
+      resolve: buffer(
+        "timestamps",
+        wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+      ),
+      read:    buffer(
+        "timestamps readback",
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+      ),
+    });
+    Ok(())
+  }
+
+  /// Blocks until the last step is done and says how many milliseconds the
+  /// GPU spent in each of its [`PASSES`]. Needs [`Self::time_passes`].
+  pub fn pass_ms(&self) -> Result<[f32; 3]> {
+    let Some(timers) = &self.timers else {
+      bail!("the passes are not being timed");
+    };
+    timers.read.map_async(wgpu::MapMode::Read, .., |_| {});
+    self.device.poll(wgpu::PollType::Wait {
+      submission_index: None,
+      timeout:          None,
+    })?;
+    let ticks: [u64; STAMPS as usize] = {
+      let view = timers.read.get_mapped_range(..)?;
+      bytemuck::pod_read_unaligned(&view)
+    };
+    timers.read.unmap();
+    let ms = f64::from(self.queue.get_timestamp_period()) / 1e6;
+    Ok(array::from_fn(|k| {
+      (ticks[2 * k + 1].saturating_sub(ticks[2 * k]) as f64 * ms) as f32
+    }))
   }
 
   /// Blocks until the GPU has finished the given submission.

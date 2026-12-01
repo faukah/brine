@@ -1,6 +1,7 @@
 //! Run without a window: step, print stats, write PNG frames.
 
 use std::{
+  mem,
   path::{Path, PathBuf},
   time::Instant,
 };
@@ -58,9 +59,18 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
   let shot_span = args.shots_over.unwrap_or(steps).min(steps);
   let shot_from = steps - shot_span;
   let shot_every = shot_span.checked_div(args.shots).filter(|&n| n > 0);
+  if args.profile {
+    sim.time_passes()?;
+  }
+  let mut spent = [0.0_f32; sim::PASSES.len()];
   let mut lap = Instant::now();
   for step in 1..=steps {
     let index = sim.step();
+    if args.profile {
+      for (sum, ms) in spent.iter_mut().zip(sim.pass_ms()?) {
+        *sum += ms;
+      }
+    }
     // Never let more than a few steps queue up ahead of the GPU.
     if step % 8 == 0 {
       sim.wait(index)?;
@@ -77,6 +87,17 @@ pub fn run(args: &Args, steps: u32) -> Result<()> {
         sim.step_count(),
         s.line()
       );
+      if args.profile {
+        let each: Vec<String> = sim::PASSES
+          .iter()
+          .zip(&mut spent)
+          .map(|(name, sum)| {
+            let ms = mem::take(sum) / every as f32;
+            format!("{name} {ms:.2} ms")
+          })
+          .collect();
+        println!("              {}", each.join("  "));
+      }
     }
     if let Some(n) = shot_every
       && step > shot_from
