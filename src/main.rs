@@ -46,8 +46,10 @@ const WORLDS: [World; 4] = [
   // dark between them. Nobody steers: the field pushes each one, so weakly
   // that one alone stays where it is and only a crowd moves anything. Each
   // signal pulls or pushes a newcomer at random, so kinds chase, flee and
-  // ring each other instead of sorting. Lives are long, and newcomers with
-  // random genomes fill the empty slots as dust.
+  // ring each other instead of sorting. Each leaves its signals to one side
+  // of itself, the side its genome names, so a heap of kin that likes its
+  // own signals travels, with whoever it draws in tow. Lives are long, and
+  // newcomers with random genomes fill the empty slots as dust.
   World {
     name:     "sea",
     n:        1_048_576,
@@ -59,6 +61,8 @@ const WORLDS: [World; 4] = [
       ("force", 0.1),
       ("glide", 0.6),
       ("flock", 0.0),
+      ("aim", 3.0),
+      ("cling", 48.0),
       ("crowd", 0.0),
       ("noise", 0.0),
       ("sun", 0.02),
