@@ -6,6 +6,8 @@
   rustfmt,
   cargo-deny,
   taplo,
+  imagemagick,
+  nushell,
 }:
 mkShell {
   strictDeps = true;
@@ -15,6 +17,9 @@ mkShell {
     toolchain
     cargo-deny
     taplo
+    # scripts/search.nu reads frames with it
+    imagemagick
+    nushell
   ];
 
   env = {
