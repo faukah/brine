@@ -10,8 +10,9 @@
 # best is for an eye to say, so every round ends in a sheet of its best
 # worlds, and the next round changes the ones picked from it.
 #
-#   search.nu round                     the sea as it is, then 30 changed ones
-#   search.nu round --parents "12 31"   30 more, changed from candidates 12 and 31
+#   search.nu round                     the sea as it is, then 50 changed ones
+#   search.nu round --parents "12 31"   50 more, changed from candidates 12 and 31
+#   search.nu round --gpus 10           the same, ten candidates at a time, one to a card
 #   search.nu sheet                     the best so far, as a picture and a table
 #   search.nu try force=0.3 aim=5       one candidate by hand
 #   search.nu show 12                   how to run a candidate
@@ -166,12 +167,18 @@ def movement [early: path, late: path]: nothing -> float {
 
 # Runs one world and reads it: what its last stats line says, its structure
 # by scale and how much of it moved. Its last frame is kept as `frame`.
-def run-world [bin: path, dir: path, set: list<any>, seed: int, frame: path]: nothing -> record {
-  let late = $dir | path join scratch run.png
-  let early = $dir | path join scratch $"run_($steps - $apart).png"
+#
+# `gpu` is the card to run on, or null for the fastest. Runs on different
+# cards may go on at the same time: each card has its own scratch files.
+def run-world [bin: path, dir: path, set: list<any>, seed: int, frame: path, gpu: any]: nothing -> record {
+  let scratch = $dir | path join scratch ($gpu | default 0 | into string)
+  mkdir $scratch
+  let late = $scratch | path join run.png
+  let early = $scratch | path join $"run_($steps - $apart).png"
   let flags = $set | each {|s| [--set $"($s.name)=($s.value)"] } | flatten
+  let card = if $gpu == null { [] } else { [--gpu $gpu] }
   let out = (^$bin -n $particles --grid $grid --seed $seed --headless $steps --every $steps
-    --shots 2 --shots-over (2 * $apart) --size $side -o $late ...$flags) | complete
+    --shots 2 --shots-over (2 * $apart) --size $side -o $late ...$flags ...$card) | complete
   let stats = $out.stdout | lines | where $it starts-with step | last 1
     | parse -r 'pop\s+(?<pop>\d+)\s+births\s+(?<births>[\d.]+)\s+deaths\s+(?<deaths>[\d.]+)\s+E\s+(?<energy>[\d.]+).*?age\s+(?<age>\d+).*?speed\s+(?<speed>[\d.]+)\s+still\s+(?<still>\d+)%'
   if $out.exit_code != 0 or ($stats | is-empty) {
@@ -208,25 +215,23 @@ def worth [run: record, base_moved: float]: nothing -> float {
 
 # Runs a candidate once per seed and scores it by its worse run, since a look
 # that shows up only now and then is not worth much.
-def evaluate [bin: path, dir: path, all: list<any>, set: list<any>, gen: int, parent: any]: nothing -> record {
-  let id = if ($all | is-empty) { 0 } else { ($all.id | math max) + 1 }
+#
+# `base` is how much of the sea as it is moved, which the others are measured
+# against, or null for that sea itself. `gpu` is as for `run-world`.
+def evaluate [bin: path, dir: path, id: int, base: any, set: list<any>, gen: int, parent: any, gpu: any]: nothing -> record {
   let started = date now
-  let runs = $seeds | each {|seed| run-world $bin $dir $set $seed ($dir | path join frames $"($id)-($seed).png") }
+  let runs = $seeds | each {|seed| run-world $bin $dir $set $seed ($dir | path join frames $"($id)-($seed).png") $gpu }
   let good = $runs | where ok
-  # the first candidate is the sea as it is, and the measure of the others
-  let base = if ($all | is-empty) {
-    if ($good | is-empty) { 0.0 } else { $good.moved | math avg }
-  } else {
-    $all | where id == 0 | first | get moved
-  }
-  let scores = $runs | each {|run| worth $run $base }
+  let moved = if ($good | is-empty) { 0.0 } else { $good.moved | math avg }
+  let against = $base | default $moved
+  let scores = $runs | each {|run| worth $run $against }
   {
     id: $id
     gen: $gen
     parent: $parent
     set: $set
     score: ($scores | math min)
-    moved: (if ($good | is-empty) { 0.0 } else { $good.moved | math avg })
+    moved: $moved
     still: (if ($good | is-empty) { 0 } else { $good.still | math avg | math round })
     seconds: ((date now) - $started | into int | $in / 1_000_000_000 | math round)
     runs: $runs
@@ -245,10 +250,10 @@ def line [c: record]: nothing -> string {
 
 # What a search has found so far, after running the sea as it is if nothing
 # has run yet: it is what every other candidate is measured against.
-def begun [bin: path, dir: path]: nothing -> list<any> {
+def begun [bin: path, dir: path, gpu: any]: nothing -> list<any> {
   let all = results $dir
   if not ($all | is-empty) { return $all }
-  let base = evaluate $bin $dir [] [] 0 null
+  let base = evaluate $bin $dir 0 null [] 0 null $gpu
   keep $dir $base
   print (line $base)
   [$base]
@@ -264,15 +269,16 @@ def binary []: nothing -> path {
 # candidates changed from the parents.
 def "main round" [
   --name: string = "sea" # which search this belongs to
-  --count: int = 30 # candidates to run
+  --count: int = 50 # candidates to run
   --parents: string = "" # ids to change, as "3 17 21"; the sea as it is in the first round, else the best six
   --wide: float = 0.15 # how far a change goes, as a share of the tunable's range
+  --gpus: int = 1 # cards to run on at the same time, a candidate each
 ] {
   let bin = binary
   let dir = home $name
-  mut all = begun $bin $dir
-  let gen = ($all.gen | math max) + 1
-  let found = $all
+  # with one card brine picks it, with several they are told apart by number
+  let found = begun $bin $dir (if $gpus > 1 { 0 } else { null })
+  let gen = ($found.gen | math max) + 1
   let from = if $parents != "" {
     $parents | split row --regex '[\s,]+' | where $it != "" | each {|id| $found | where id == ($id | into int) | first }
   } else if $gen == 1 {
@@ -282,15 +288,26 @@ def "main round" [
   }
   if ($from | is-empty) { error make { msg: "no parents to change" } }
   print $"round ($gen): ($count) candidates from ($from.id | str join ', ')"
-  for _ in 1..$count {
+  let first = ($found.id | math max) + 1
+  let base = $found | where id == 0 | first | get moved
+  let todo = 0..<$count | each {|k|
     let parent = $from | shuffle | first
     # the first round casts wide from the one sea, later ones stay near what was picked
     let genes = if $gen == 1 { random int 1..4 } else { random int 1..3 }
-    let set = change $parent.set $genes $wide
-    let candidate = evaluate $bin $dir $all $set $gen $parent.id
+    { id: ($first + $k), parent: $parent.id, set: (change $parent.set $genes $wide), card: ($k mod $gpus) }
+  }
+  let run = {|c, gpu|
+    let candidate = evaluate $bin $dir $c.id $base $c.set $gen $c.parent $gpu
     keep $dir $candidate
     print (line $candidate)
-    $all = $all ++ [$candidate]
+  }
+  if $gpus <= 1 {
+    $todo | each {|c| do $run $c null } | ignore
+  } else {
+    # a queue for each card, all of them at the same time
+    0..<$gpus | each {|card| $todo | where card == $card }
+      | par-each --threads $gpus {|queue| $queue | each {|c| do $run $c $c.card } }
+      | ignore
   }
   main sheet --name $name --gen $gen
 }
@@ -302,12 +319,13 @@ def "main try" [
 ] {
   let bin = binary
   let dir = home $name
-  let all = begun $bin $dir
+  let all = begun $bin $dir null
   let set = $pairs | each {|pair|
     let parts = $pair | split row "="
     { name: $parts.0, value: ($parts.1 | into float) }
   } | sort-by name
-  let candidate = evaluate $bin $dir $all $set ($all.gen | math max) null
+  let base = $all | where id == 0 | first | get moved
+  let candidate = evaluate $bin $dir (($all.id | math max) + 1) $base $set ($all.gen | math max) null null
   keep $dir $candidate
   print (line $candidate)
 }
