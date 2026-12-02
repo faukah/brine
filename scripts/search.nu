@@ -245,7 +245,9 @@ def flags [set: list<any>]: nothing -> string {
 def line [c: record]: nothing -> string {
   let score = $c.score | math round --precision 2
   let moved = $c.moved | math round --precision 3
-  $"#($c.id) gen ($c.gen) from ($c.parent | default '-')  score ($score)  moved ($moved)  still ($c.still)%  ($c.seconds) s  (flags $c.set)"
+  let failed = $c.runs | where {|run| not $run.ok }
+  let why = if ($failed | is-empty) { "" } else { $"  FAILED: ($failed | first | get why)" }
+  $"#($c.id) gen ($c.gen) from ($c.parent | default '-')  score ($score)  moved ($moved)  still ($c.still)%  ($c.seconds) s  (flags $c.set)($why)"
 }
 
 # What a search has found so far, after running the sea as it is if nothing
