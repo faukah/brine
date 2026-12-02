@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::wgpu;
-use misstep::{Result, ResultExt as _, bail};
+use misstep::{Result, ResultExt as _, bail, ensure};
 
 use crate::{
   Args,
@@ -31,19 +31,31 @@ pub struct Gpu {
 }
 
 /// The GPU with this number among `adapters`, in the order the system lists
-/// them.
+/// them. Renderers that compute on the CPU are not counted.
 pub fn pick(
-  mut adapters: Vec<wgpu::Adapter>,
+  adapters: Vec<wgpu::Adapter>,
   index: usize,
 ) -> Result<wgpu::Adapter> {
-  if index < adapters.len() {
-    return Ok(adapters.swap_remove(index));
+  let mut cards: Vec<wgpu::Adapter> = adapters
+    .into_iter()
+    .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+    .collect();
+  if index < cards.len() {
+    return Ok(cards.swap_remove(index));
   }
+  ensure!(
+    !cards.is_empty(),
+    "no GPU is visible, only renderers that compute on the CPU"
+  );
   let known: Vec<String> = (0..)
-    .zip(&adapters)
+    .zip(&cards)
     .map(|(k, adapter): (usize, _)| {
       let info = adapter.get_info();
-      format!("  {k}: {} ({:?})", info.name, info.backend)
+      let line = format!(
+        "  {k}: {} ({:?}) {}",
+        info.name, info.backend, info.device_pci_bus_id
+      );
+      line.trim_end().to_owned()
     })
     .collect();
   bail!("there is no GPU {index}; there are:\n{}", known.join("\n"))

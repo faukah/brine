@@ -169,8 +169,15 @@ pub fn device_descriptor(
   }
 }
 
-/// Fails early, with a readable reason, if `adapter` cannot hold the weights.
+/// Fails early, with a readable reason, if `adapter` computes on the CPU or
+/// cannot hold the weights.
 pub fn check_adapter(adapter: &wgpu::Adapter, shape: Shape) -> Result<()> {
+  let info = adapter.get_info();
+  ensure!(
+    info.device_type != wgpu::DeviceType::Cpu,
+    "found only {}, which computes on the CPU; no GPU is visible",
+    info.name
+  );
   let limits = adapter.limits();
   let have = limits
     .max_storage_buffer_binding_size
@@ -178,10 +185,11 @@ pub fn check_adapter(adapter: &wgpu::Adapter, shape: Shape) -> Result<()> {
   let need = shape.weight_bytes();
   ensure!(
     have >= need,
-    "{} particles need a {} MiB weight buffer, this GPU allows {} MiB; lower \
-     --n, --brain or --channels",
+    "{} particles need a {} MiB weight buffer, {} allows {} MiB; lower --n, \
+     --brain or --channels",
     shape.n,
     need >> 20,
+    info.name,
     have >> 20
   );
   Ok(())

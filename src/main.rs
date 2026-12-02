@@ -260,7 +260,8 @@ pub struct Args {
   socket: Option<PathBuf>,
 
   /// Which GPU to use, counted from 0 in the order the system lists them,
-  /// instead of the fastest.
+  /// instead of the fastest. Renderers that compute on the CPU are not
+  /// counted; a number too high lists the GPUs.
   #[pound(long)]
   gpu: Option<usize>,
 
